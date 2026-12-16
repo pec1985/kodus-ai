@@ -1,4 +1,5 @@
 import { createLogger } from '@libs/core/log/logger';
+import { reviewCommandAccess } from '@libs/platform/application/services/commenter-access';
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
@@ -16,10 +17,12 @@ import {
     hasReviewMarker,
     isForceReviewCommand,
     isKodyMentionNonReview,
+    isRuntimeAllCommand,
+    isRuntimeCommand,
     isReviewCommand,
     parseReviewDirective,
     requestedReviewModeOf,
-    parseCustomAgentCommand
+    parseCustomAgentCommand,
 } from '@libs/common/utils/codeManagement/codeCommentMarkers';
 import { isNewThreadReply } from '@libs/common/utils/codeManagement/threadReply';
 import {
@@ -27,6 +30,7 @@ import {
     type GitlabDraftChangesLike,
 } from '@libs/common/utils/webhooks/gitlab-draft.utils';
 import { getMappedPlatform } from '@libs/common/utils/webhooks';
+import { gitlabWebhookSource } from '@libs/common/utils/webhooks/webhook-source-host';
 import { PlatformType } from '@libs/core/domain/enums/platform-type.enum';
 import { PullRequestClosedEvent } from '@libs/core/domain/events/pull-request-closed.event';
 import { EnqueueCodeReviewJobUseCase } from '@libs/core/workflow/application/use-cases/enqueue-code-review-job.use-case';
@@ -39,6 +43,54 @@ import {
 } from '@libs/platform/domain/platformIntegrations/interfaces/webhook-event-handler.interface';
 import { SavePullRequestUseCase } from '@libs/platformData/application/use-cases/pullRequests/save.use-case';
 import { CodeManagementService } from '../../adapters/services/codeManagement.service';
+import {
+    RUNTIME_PULL_REQUEST_GATE_TOKEN,
+    type RuntimePullRequestGate,
+} from '@libs/runtime-publish/domain/pull-request-observation-gate';
+import {
+    RuntimeWebhookEvents,
+    type RuntimePullRequestEvent,
+} from '../runtime-webhook-events';
+
+/** GitLab's project and group access token users (`project_<id>_bot_<hex>`), the bot accounts a webhook names. */
+const GITLAB_BOT_USERNAME = /^(?:project|group)_\d+_bot(?:_[0-9a-f]+)?$/i;
+import { gitlabDefaultBranchPushOf } from './default-branch-push';
+export { gitlabDefaultBranchPushOf } from './default-branch-push';
+
+/**
+ * The Runtime event of a `Merge Request Hook`, or none: open, reopen, close,
+ * merge (a closed PR to the Runtime), an update with a new head commit
+ * (`synchronize`), and draft to ready (`ready_for_review`).
+ */
+export function gitlabRuntimeEventOf(payload: any): RuntimePullRequestEvent | undefined {
+    const attributes = payload?.object_attributes ?? {};
+    switch (attributes.action) {
+        case 'open':
+            return 'opened';
+        case 'reopen':
+            return 'reopened';
+        case 'close':
+        case 'merge':
+            return 'closed';
+        case 'update': {
+            const head = attributes.last_commit?.id;
+            if (head && attributes.oldrev && head !== attributes.oldrev) {
+                return 'synchronize';
+            }
+            return isGitlabDraftToReadyChange(payload?.changes ?? {})
+                ? 'ready_for_review'
+                : undefined;
+        }
+        default:
+            return undefined;
+    }
+}
+
+
+const labelTitles = (labels: unknown): string[] =>
+    (Array.isArray(labels) ? labels : [])
+        .map((l: any) => (typeof l === 'string' ? l : l?.title))
+        .filter((t): t is string => typeof t === 'string');
 
 type GitlabCodeReviewTriggerPayload = {
     readonly object_attributes?: {
@@ -47,9 +99,11 @@ type GitlabCodeReviewTriggerPayload = {
         readonly last_commit?: { readonly id?: string | null } | null;
         readonly oldrev?: string | null;
     } | null;
-    readonly changes?: (GitlabDraftChangesLike & {
-        readonly description?: unknown;
-    }) | null;
+    readonly changes?:
+        | (GitlabDraftChangesLike & {
+              readonly description?: unknown;
+          })
+        | null;
 };
 
 export const shouldTriggerGitlabCodeReview = (
@@ -123,6 +177,11 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
         private readonly outboxRepository: IOutboxMessageRepository,
         @Optional()
         private readonly enqueueAstGraphUpdateOnMergedUseCase?: EnqueueAstGraphUpdateOnMergedUseCase,
+        // Provided only where Kody Runtime is on (RuntimePullRequestGateModule);
+        // without it nothing is written for the Runtime.
+        @Optional()
+        @Inject(RUNTIME_PULL_REQUEST_GATE_TOKEN)
+        private readonly runtimeGate?: RuntimePullRequestGate,
     ) {}
 
     /**
@@ -131,10 +190,17 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
      * @returns True if this handler can process the event, false otherwise.
      */
     public canHandle(params: IWebhookEventParams): boolean {
-        return (
-            params.platformType === PlatformType.GITLAB &&
-            ['Merge Request Hook', 'Note Hook'].includes(params.event)
-        );
+        if (params.platformType !== PlatformType.GITLAB) {
+            return false;
+        }
+        // Runtime filters candidates by membership and configured branch before recording.
+        if (params.event === 'Push Hook') {
+            return (
+                !!this.runtimeGate &&
+                gitlabDefaultBranchPushOf(params.event, params.payload, !!this.runtimeGate?.shouldRecordPush) !== null
+            );
+        }
+        return ['Merge Request Hook', 'Note Hook'].includes(params.event);
     }
 
     /**
@@ -151,6 +217,9 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                 break;
             case 'Note Hook':
                 await this.handleComment(params);
+                break;
+            case 'Push Hook':
+                await this.recordDefaultBranchPushForRuntime(params);
                 break;
             default:
                 this.logger.warn({
@@ -194,7 +263,7 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
         const context = await this.webhookContextService.getContext(
             PlatformType.GITLAB,
             String(payload?.project?.id),
-            { host: extractGitlabHost(payload) },
+            gitlabWebhookSource(payload),
         );
 
         // If no active automation found, complete the webhook processing immediately
@@ -213,9 +282,17 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
         }
 
         try {
+            await this.recordMergeRequestEventForRuntime(
+                params,
+                context.organizationAndTeamData,
+            );
+
             // Check if we should trigger code review based on the MR action
             if (this.shouldTriggerCodeReviewForGitLab(payload)) {
-                await this.savePullRequestUseCase.execute(params);
+                await this.savePullRequestUseCase.execute({
+                    ...params,
+                    organizationAndTeamData: context?.organizationAndTeamData,
+                });
 
                 if (
                     this.enqueueCodeReviewJobUseCase &&
@@ -304,9 +381,11 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
 
                 if (payload?.object_attributes?.action === 'merge') {
                     try {
-                        await this.generateIssuesFromPrClosedUseCase.execute(
-                            params,
-                        );
+                        await this.generateIssuesFromPrClosedUseCase.execute({
+                            ...params,
+                            organizationAndTeamData:
+                                context?.organizationAndTeamData,
+                        });
                     } catch (error) {
                         this.logger.error({
                             message: 'Failed to generate issues from merged MR',
@@ -359,7 +438,8 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
 
                                 this.enqueueAstGraphUpdateOnMergedUseCase
                                     ?.execute({
-                                        prNumber: payload?.object_attributes?.iid,
+                                        prNumber:
+                                            payload?.object_attributes?.iid,
                                         repoExternalId: repository.id,
                                         repoName: repository.name,
                                         platform: PlatformType.GITLAB,
@@ -375,7 +455,8 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                                     .catch((e) => {
                                         this.logger.warn({
                                             message: `[AST-GRAPH] Failed to enqueue graph update after MR#${mrNumber} merge`,
-                                            context: GitLabMergeRequestHandler.name,
+                                            context:
+                                                GitLabMergeRequestHandler.name,
                                             error: e,
                                         });
                                     });
@@ -392,22 +473,26 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                     if (context.organizationAndTeamData) {
                         // Durable sandbox invalidation via outbox (SBX-05).
                         const prKey = `${context.organizationAndTeamData.organizationId}:${repository.id}:${payload?.object_attributes?.iid}`;
-                        await this.outboxRepository.create({
-                            jobId: undefined,
-                            exchange: 'sandbox.events',
-                            routingKey: SANDBOX_INVALIDATE_ROUTING_KEY,
-                            payload: {
-                                prKey,
-                                reason: 'pr_closed',
-                            } satisfies SandboxInvalidatePayload,
-                        }).catch((err) => {
-                            this.logger.warn({
-                                message: '[SBX-05] Failed to write sandbox invalidation outbox message',
-                                context: GitLabMergeRequestHandler.name,
-                                error: err instanceof Error ? err : undefined,
-                                metadata: { prKey },
+                        await this.outboxRepository
+                            .create({
+                                jobId: undefined,
+                                exchange: 'sandbox.events',
+                                routingKey: SANDBOX_INVALIDATE_ROUTING_KEY,
+                                payload: {
+                                    prKey,
+                                    reason: 'pr_closed',
+                                } satisfies SandboxInvalidatePayload,
+                            })
+                            .catch((err) => {
+                                this.logger.warn({
+                                    message:
+                                        '[SBX-05] Failed to write sandbox invalidation outbox message',
+                                    context: GitLabMergeRequestHandler.name,
+                                    error:
+                                        err instanceof Error ? err : undefined,
+                                    metadata: { prKey },
+                                });
                             });
-                        });
 
                         // TODO(SBX-05): GitLab force-push events arrive as 'update' with
                         // oldrev !== last_commit.id — not distinguishable from regular push
@@ -431,22 +516,26 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                     if (context.organizationAndTeamData) {
                         // Durable sandbox invalidation via outbox (SBX-05).
                         const prKey = `${context.organizationAndTeamData.organizationId}:${repository.id}:${payload?.object_attributes?.iid}`;
-                        await this.outboxRepository.create({
-                            jobId: undefined,
-                            exchange: 'sandbox.events',
-                            routingKey: SANDBOX_INVALIDATE_ROUTING_KEY,
-                            payload: {
-                                prKey,
-                                reason: 'pr_closed',
-                            } satisfies SandboxInvalidatePayload,
-                        }).catch((err) => {
-                            this.logger.warn({
-                                message: '[SBX-05] Failed to write sandbox invalidation outbox message',
-                                context: GitLabMergeRequestHandler.name,
-                                error: err instanceof Error ? err : undefined,
-                                metadata: { prKey },
+                        await this.outboxRepository
+                            .create({
+                                jobId: undefined,
+                                exchange: 'sandbox.events',
+                                routingKey: SANDBOX_INVALIDATE_ROUTING_KEY,
+                                payload: {
+                                    prKey,
+                                    reason: 'pr_closed',
+                                } satisfies SandboxInvalidatePayload,
+                            })
+                            .catch((err) => {
+                                this.logger.warn({
+                                    message:
+                                        '[SBX-05] Failed to write sandbox invalidation outbox message',
+                                    context: GitLabMergeRequestHandler.name,
+                                    error:
+                                        err instanceof Error ? err : undefined,
+                                    metadata: { prKey },
+                                });
                             });
-                        });
 
                         this.eventEmitter.emit(
                             'pull-request.closed',
@@ -468,11 +557,18 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                 payload?.object_attributes?.action === 'update'
             ) {
                 // For closed or merged MRs, just save the state without triggering automation
-                await this.savePullRequestUseCase.execute(params);
+                await this.savePullRequestUseCase.execute({
+                    ...params,
+                    organizationAndTeamData: context?.organizationAndTeamData,
+                });
 
                 if (payload?.object_attributes?.action === 'merge') {
                     this.generateIssuesFromPrClosedUseCase
-                        .execute(params)
+                        .execute({
+                            ...params,
+                            organizationAndTeamData:
+                                context?.organizationAndTeamData,
+                        })
                         .catch((error) => {
                             this.logger.error({
                                 message:
@@ -525,7 +621,7 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
         const context = await this.webhookContextService.getContext(
             PlatformType.GITLAB,
             String(payload?.project?.id),
-            { host: extractGitlabHost(payload) },
+            gitlabWebhookSource(payload),
         );
 
         // `getContext` returns null for a project with no active automation --
@@ -558,8 +654,7 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
             // the action field, so treat missing action as 'create'.
             // Gate on noteable_type to ignore issue/snippet/commit notes.
             if (
-                payload?.object_attributes?.noteable_type ===
-                    'MergeRequest' &&
+                payload?.object_attributes?.noteable_type === 'MergeRequest' &&
                 (!payload?.object_attributes?.action ||
                     payload?.object_attributes?.action === 'create')
             ) {
@@ -575,11 +670,38 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                 }
 
                 const botUsername = context.botUsername;
+
+                // `@kody runtime` goes to the Runtime trigger, not to a review
+                // or the chat, on a project in a Runtime environment. Only a
+                // new note gets here (an edit does not run it again).
+                const runtimeCtx = isRuntimeCommand(comment.body)
+                    ? await this.runtime.commandContext(
+                          String(payload?.project?.id ?? ''),
+                          gitlabWebhookSource(payload),
+                      )
+                    : undefined;
+                if (runtimeCtx) {
+                    await this.recordRuntimeCommand(
+                        params,
+                        runtimeCtx,
+                        comment.body,
+                        botUsername,
+                    );
+                    return;
+                }
+
                 // `@kody -v <agent>` reviews the PR again with that custom agent only.
-                const customAgentSlug = parseCustomAgentCommand(comment.body, botUsername);
+                const customAgentSlug = parseCustomAgentCommand(
+                    comment.body,
+                    botUsername,
+                );
                 const isStartCommand =
-                    isReviewCommand(comment.body, botUsername) || !!customAgentSlug;
-                const isForceCommand = isForceReviewCommand(comment.body, botUsername);
+                    isReviewCommand(comment.body, botUsername) ||
+                    !!customAgentSlug;
+                const isForceCommand = isForceReviewCommand(
+                    comment.body,
+                    botUsername,
+                );
                 const hasMarker = hasReviewMarker(comment.body);
 
                 if (isStartCommand && !hasMarker) {
@@ -593,13 +715,33 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                     // Prepare params for use cases
                     const updatedParams = {
                         ...params,
+                        organizationAndTeamData:
+                            context?.organizationAndTeamData,
                         payload: {
                             ...payload,
                             action: 'synchronize',
-                            origin: isForceCommand ? 'command-force' : 'command',
+                            origin: isForceCommand
+                                ? 'command-force'
+                                : 'command',
                             triggerCommentId: comment?.id,
-                            reviewDirective: parseReviewDirective(comment.body, botUsername),
-                            requestedReviewMode: requestedReviewModeOf(comment.body, botUsername),
+                            reviewDirective: parseReviewDirective(
+                                comment.body,
+                                botUsername,
+                            ),
+                            requestedReviewMode: requestedReviewModeOf(
+                                comment.body,
+                                botUsername,
+                            ),
+                            requestedReviewModeAccess:
+                                await reviewCommandAccess(
+                                    this.codeManagement,
+                                    params,
+                                    context.organizationAndTeamData,
+                                    requestedReviewModeOf(
+                                        comment.body,
+                                        botUsername,
+                                    ),
+                                ),
                             onlyCustomAgent: customAgentSlug,
                         },
                     };
@@ -623,7 +765,11 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
                     !isStartCommand &&
                     !hasMarker &&
                     (isKodyMentionNonReview(comment.body, botUsername) ||
-                        isNewThreadReply(PlatformType.GITLAB, params.event, payload))
+                        isNewThreadReply(
+                            PlatformType.GITLAB,
+                            params.event,
+                            payload,
+                        ))
                 ) {
                     this.chatWithKodyFromGitUseCase.execute(params);
                     return;
@@ -639,6 +785,130 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
             });
             throw error;
         }
+    }
+
+    /** The Runtime's outbox writes (runtime-webhook-events.ts), shared by every platform's handler. */
+    private get runtime(): RuntimeWebhookEvents {
+        this.runtimeEvents ??= new RuntimeWebhookEvents({
+            gate: this.runtimeGate,
+            outbox: this.outboxRepository,
+            context: this.webhookContextService,
+            platform: PlatformType.GITLAB,
+        });
+        return this.runtimeEvents;
+    }
+
+    private runtimeEvents?: RuntimeWebhookEvents;
+
+    /** The project as the team's repository listing holds it: numeric id, path_with_namespace as name. */
+    private runtimeRepositoryOf(payload: any) {
+        const project = payload?.project ?? {};
+        const name = project.path_with_namespace;
+        return {
+            id: String(project.id ?? ''),
+            name,
+            ...(name ? { fullName: name } : {}),
+        };
+    }
+
+    private isBotUser(user: any, botUsername?: string): boolean {
+        const username = typeof user?.username === 'string' ? user.username : '';
+        return (
+            user?.bot === true ||
+            GITLAB_BOT_USERNAME.test(username) ||
+            (!!botUsername && username.toLowerCase() === botUsername.toLowerCase())
+        );
+    }
+
+    private async recordMergeRequestEventForRuntime(
+        params: IWebhookEventParams,
+        organizationAndTeamData: { organizationId?: string; teamId?: string },
+    ): Promise<void> {
+        if (!this.runtime.enabled) return;
+        const payload = params.payload;
+        const event = gitlabRuntimeEventOf(payload);
+        if (!event) return;
+        const attributes = payload?.object_attributes ?? {};
+        // The hook's `user` is whoever acted; it is the author only when the ids match.
+        const actorIsAuthor =
+            payload?.user?.id !== undefined &&
+            String(payload.user.id) === String(attributes.author_id);
+        await this.runtime.recordPullRequestEvent({
+            organizationAndTeamData,
+            repository: this.runtimeRepositoryOf(payload),
+            prNumber: Number(attributes.iid),
+            event,
+            headSha: attributes.last_commit?.id,
+            ...(typeof attributes.draft === 'boolean'
+                ? { draft: attributes.draft }
+                : {}),
+            labels: labelTitles(payload?.labels ?? attributes.labels),
+            ...(actorIsAuthor
+                ? {
+                      author: {
+                          login: payload.user.username,
+                          isBot: this.isBotUser(payload.user),
+                      },
+                  }
+                : {}),
+            correlationId: params.correlationId,
+        });
+    }
+
+    /** A new `@kody runtime` note on a merge request; a bot's note asks nothing. */
+    private async recordRuntimeCommand(
+        params: IWebhookEventParams,
+        organizationAndTeamData: { organizationId?: string; teamId?: string },
+        body: string,
+        botUsername?: string,
+    ): Promise<void> {
+        const payload = params.payload;
+        const mergeRequest = payload?.merge_request;
+        if (!mergeRequest?.iid || this.isBotUser(payload?.user, botUsername)) {
+            return;
+        }
+        await this.runtime.recordPullRequestEvent({
+            organizationAndTeamData,
+            repository: this.runtimeRepositoryOf(payload),
+            prNumber: Number(mergeRequest.iid),
+            event: 'comment',
+            headSha: mergeRequest.last_commit?.id,
+            ...(typeof mergeRequest.draft === 'boolean'
+                ? { draft: mergeRequest.draft }
+                : {}),
+            labels: labelTitles(mergeRequest.labels),
+            commenter: {
+                ...(payload?.user?.id !== undefined
+                    ? { id: String(payload.user.id) }
+                    : {}),
+                ...(payload?.user?.username
+                    ? { login: payload.user.username }
+                    : {}),
+            },
+            commentId: payload?.object_attributes?.id,
+            ...(isRuntimeAllCommand(body) ? { flows: true as const } : {}),
+            correlationId: params.correlationId,
+        });
+    }
+
+    /** Forward a candidate push to the Runtime gate. */
+    private async recordDefaultBranchPushForRuntime(
+        params: IWebhookEventParams,
+    ): Promise<void> {
+        const push = gitlabDefaultBranchPushOf(params.event, params.payload, !!this.runtimeGate?.shouldRecordPush);
+        const repository = this.runtimeRepositoryOf(params.payload);
+        if (!this.runtime.enabled || !push || !repository.id || !repository.name) {
+            return;
+        }
+        await this.runtime.recordDefaultBranchPush({
+            platform: PlatformType.GITLAB,
+            repository,
+            defaultBranch: push.branch === params.payload?.project?.default_branch,
+            branch: push.branch,
+            headSha: push.after,
+            correlationId: params.correlationId,
+            source: gitlabWebhookSource(params.payload),
+        });
     }
 
     private shouldTriggerCodeReviewForGitLab(
@@ -663,24 +933,9 @@ export class GitLabMergeRequestHandler implements IWebhookEventHandler {
 
 /**
  * Returns the lowercased host of the GitLab instance that emitted the webhook.
- * Used to disambiguate `IntegrationConfig`s when two self-hosted GitLab
- * instances share the same numeric `project.id`.
+ * GitLab numbers projects per instance, so webhooks are resolved on this
+ * host (`webhookConfigsOfInstance`).
  */
 export function extractGitlabHost(payload: any): string | undefined {
-    const sources = [
-        payload?.project?.git_http_url,
-        payload?.project?.web_url,
-        payload?.project?.url,
-        payload?.repository?.url,
-        payload?.repository?.homepage,
-    ];
-    for (const source of sources) {
-        if (typeof source !== 'string' || !source) continue;
-        try {
-            return new URL(source).hostname.toLowerCase();
-        } catch {
-            continue;
-        }
-    }
-    return undefined;
+    return gitlabWebhookSource(payload).host;
 }

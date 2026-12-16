@@ -88,6 +88,24 @@ function setup(approvalActive: boolean, provider = PlatformType.GITHUB) {
     return { run, save, stored, authorization, code, centralized };
 }
 
+it('stores Runtime in the shared review configuration and removes the repo value on inherit', async () => {
+    const global = setup(true);
+    await global.run({ runtimeEnabled: true });
+    expect(global.save.mock.calls[0][1].configs.runtimeEnabled).toBe(true);
+
+    const repo = setup(true);
+    Object.assign(repo.stored.configs, { runtimeEnabled: true });
+    await repo.run({ runtimeEnabled: false }, { repositoryId: 'repo' });
+    expect(repo.save.mock.calls[0][1].repositories[0].configs.runtimeEnabled).toBe(false);
+
+    const inherited = setup(true);
+    Object.assign(inherited.stored.configs, { runtimeEnabled: true });
+    inherited.stored.repositories[0].configs = { runtimeEnabled: false };
+    await inherited.run({}, { repositoryId: 'repo', inheritFields: ['runtimeEnabled'] });
+    expect(inherited.save.mock.calls[0][1].repositories[0].configs).not.toHaveProperty('runtimeEnabled');
+    expect(inherited.save.mock.calls[0][1].configs.runtimeEnabled).toBe(true);
+});
+
 it('sends a restore-only request to the centralized file mutation', async () => {
     const { run, stored, centralized } = setup(true);
     Object.assign(stored.configs, { riskAssessmentActive: false });
@@ -519,6 +537,88 @@ it('preserves the other legacy route when only one canonical route is edited', a
         riskReviewRouting: { noRisk: 'heavy', riskFound: 'balanced' },
     });
 });
+
+it('keeps an Ultra default mode as the no-risk route when only the other route is edited', async () => {
+    const { run, save, stored } = setup(true);
+    stored.repositories[0].configs = { reviewMode: 'ultra' };
+    await run(
+        { riskReviewRouting: { riskFound: 'balanced' } },
+        { repositoryId: 'repo' },
+    );
+    const saved = save.mock.calls[0][1].repositories[0].configs;
+    expect(
+        resolveReviewSettings(
+            getDefaultKodusConfigFile(),
+            stored.configs,
+            saved,
+        ).riskReviewRouting,
+    ).toMatchObject({ noRisk: 'ultra', riskFound: 'balanced' });
+});
+
+it('keeps an Ultra default mode as the risk-found route when only the no-risk route is edited', async () => {
+    const { run, save, stored } = setup(true);
+    stored.repositories[0].configs = { reviewMode: 'ultra' };
+    await run(
+        { riskReviewRouting: { noRisk: 'balanced' } },
+        { repositoryId: 'repo' },
+    );
+    const saved = save.mock.calls[0][1].repositories[0].configs;
+    expect(
+        resolveReviewSettings(
+            getDefaultKodusConfigFile(),
+            stored.configs,
+            saved,
+        ).riskReviewRouting,
+    ).toMatchObject({ noRisk: 'balanced', riskFound: 'ultra' });
+});
+
+it('an Ultra default mode does not overwrite a risk-found route the scope inherits', async () => {
+    const { run, save, stored } = setup(true);
+    Object.assign(stored.configs, {
+        riskReviewRouting: { riskFound: 'balanced' },
+    });
+    stored.repositories[0].configs = { reviewMode: 'ultra' };
+    await run(
+        { riskReviewRouting: { noRisk: 'heavy' } },
+        { repositoryId: 'repo' },
+    );
+    const saved = save.mock.calls[0][1].repositories[0].configs;
+    expect(saved.riskReviewRouting).toEqual({ noRisk: 'heavy' });
+});
+
+it.each([
+    [
+        'a repo on Ultra under a global that sets only the no-risk route',
+        { riskReviewRouting: { noRisk: 'balanced' } },
+        { reviewMode: 'ultra' },
+        'ultra',
+    ],
+    [
+        'a repo on Balanced under a global on Ultra',
+        { reviewMode: 'ultra' },
+        { reviewMode: 'balanced' },
+        'heavy',
+    ],
+])(
+    'editing the no-risk route keeps the risk-found route the legacy mode ran: %s',
+    async (_, global, repo, riskFound) => {
+        const { run, save, stored } = setup(true);
+        Object.assign(stored.configs, global);
+        stored.repositories[0].configs = repo as any;
+        await run(
+            { riskReviewRouting: { noRisk: 'heavy' } },
+            { repositoryId: 'repo' },
+        );
+        const saved = save.mock.calls[0][1].repositories[0].configs;
+        expect(
+            resolveReviewSettings(
+                getDefaultKodusConfigFile(),
+                stored.configs,
+                saved,
+            ).riskReviewRouting,
+        ).toMatchObject({ noRisk: 'heavy', riskFound });
+    },
+);
 
 it.each(['edit', 'restore'])(
     'preserves an inherited canonical route when migrating the other legacy route: %s',

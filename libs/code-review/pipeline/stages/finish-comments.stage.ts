@@ -1,3 +1,8 @@
+import {
+    ultraDegradedNotice,
+    ultraFallbackInfoLine,
+} from '@libs/ee/ultra-review/ultra-review-messages';
+import { KODY_RULES_REUSED_LINE } from '../services/kody-rules-reuse.service';
 import { reviewsOnlyIgnoredFiles } from '@libs/code-review/infrastructure/agents/custom-agents/custom-agent-scope';
 import { Injectable, Inject } from '@nestjs/common';
 import {
@@ -17,6 +22,7 @@ import {
 import {
     extractHttpStatus,
     getClassification,
+    LlmErrorCategory,
     llmErrorLogLevel,
 } from '@libs/llm/error-classifier';
 import { BasePipelineStage } from '@libs/core/infrastructure/pipeline/abstracts/base-stage.abstract';
@@ -27,6 +33,7 @@ import {
     resolvedProvider,
 } from '../context/code-review-pipeline.context';
 import { buildReviewErrorMessage } from '@libs/llm/review-error-diagnostics';
+import { failedPrimaryReviewers } from './primary-review-agents';
 import { PipelineError } from '@libs/core/infrastructure/pipeline/interfaces/pipeline-context.interface';
 import { formatLinkedReposSummaryLine } from '@libs/ee/linked-repositories';
 import { PostTracePrCommentUseCase } from '@libs/cli-review/application/use-cases/post-trace-pr-comment.use-case';
@@ -62,9 +69,31 @@ const SUMMARY_STEP_FAILURE: Record<SummaryStep, string> = {
     confirm: 'Could not confirm the published summary',
 };
 
+/**
+ * What the final comment says when the summary is missing (#1844 QA): the
+ * review itself completed, so without this line a clean run read "No issues
+ * were found" while the PR description stayed without its summary. A failed
+ * confirmation says nothing: the summary was written.
+ */
+const SUMMARY_MISSING_LINE: Partial<Record<SummaryStep, string>> = {
+    collect:
+        '> PR summary: not generated, since the pull request could not be read.',
+    generate:
+        '> PR summary: not generated, so the description was left as it was.',
+    publish:
+        '> PR summary: generated, but it could not be written to the pull request description.',
+};
+
 class SummaryPrUnavailableError extends Error {
     constructor() {
         super('The current pull request could not be read for the summary.');
+    }
+}
+
+/** Most adapters catch their own errors and return null for a comment they could not post. */
+class UltraNoticeNotPostedError extends Error {
+    constructor() {
+        super('The code host did not take the Ultra review notice.');
     }
 }
 
@@ -73,6 +102,7 @@ function isTransientCodeHostError(error: unknown): boolean {
     const status = extractHttpStatus(error);
     return (
         error instanceof SummaryPrUnavailableError ||
+        error instanceof UltraNoticeNotPostedError ||
         is429Error(error) ||
         (status !== undefined && status >= 500) ||
         isTransientFetchError(error)
@@ -119,7 +149,6 @@ export class UpdateCommentsAndGenerateSummaryStage extends BasePipelineStage<Cod
             repository: context.repository,
             decisions: context.traceDecisions,
             platformType: context.platformType,
-            dryRun: context.dryRun,
         });
 
         this.logger.log({
@@ -166,6 +195,16 @@ export class UpdateCommentsAndGenerateSummaryStage extends BasePipelineStage<Cod
             initialCommentData,
             lineComments,
         } = context;
+
+        // An Ultra review that did not run as configured says so in a comment
+        // of its own, whatever the final comment's settings: OFF, inactive or
+        // only-when-opened cannot hide it, and custom messages cannot edit it.
+        await this.postUltraReviewNotice(context);
+        // One that needed its fallback and still ran as configured adds a
+        // line to the final comment.
+        const ultraInfoLine = context.ultra
+            ? ultraFallbackInfoLine(context.ultra)
+            : undefined;
 
         // A "failed" review (from the user's perspective) is one with a
         // critical pipeline error — main agent rejected, sandbox blew up,
@@ -243,6 +282,7 @@ export class UpdateCommentsAndGenerateSummaryStage extends BasePipelineStage<Cod
             return context;
         }
 
+        let summaryMissingLine: string | undefined;
         if (shouldGenerateOrUpdateSummary) {
             // Which step of the summary failed. Only the model call may be
             // read as an LLM failure: the steps around it talk to the git
@@ -454,6 +494,17 @@ export class UpdateCommentsAndGenerateSummaryStage extends BasePipelineStage<Cod
                 // platform's, the slot stays empty and the run reports the
                 // platform's own message.
                 const classification = getClassification(summaryError);
+                // Only a failed model call carries a classification, so only
+                // there does the line name a cause, and only a known one: an
+                // unknown category reads "Unexpected error while running the
+                // code review", as if the review had failed (#2802 review).
+                const missing = SUMMARY_MISSING_LINE[summaryStep];
+                const cause =
+                    classification?.category === LlmErrorCategory.UNKNOWN
+                        ? undefined
+                        : classification?.friendlyMessage;
+                summaryMissingLine =
+                    missing && [missing, cause].filter(Boolean).join(' ');
 
                 // The pipeline context is Immer-frozen once an earlier stage
                 // (e.g. agent-review) ran updateContext, so a direct
@@ -487,6 +538,14 @@ export class UpdateCommentsAndGenerateSummaryStage extends BasePipelineStage<Cod
         }
 
         await this.postTraceComment(context);
+
+        const kodyRulesReusedLine = context.kodyRulesReusedFrom
+            ? KODY_RULES_REUSED_LINE
+            : undefined;
+        const extraLine =
+            [ultraInfoLine, kodyRulesReusedLine, summaryMissingLine]
+                .filter(Boolean)
+                .join('\n\n') || undefined;
 
         const { reviewFailed, reviewHasPartialErrors } =
             classifyErrors(context);
@@ -524,6 +583,13 @@ export class UpdateCommentsAndGenerateSummaryStage extends BasePipelineStage<Cod
                 context.linkedRepositoriesMetadata,
                 context.reviewWarnings,
                 !!context.onlyCustomAgent,
+                undefined,
+                extraLine,
+                context.prLevelCommentResults ?? [],
+                failedPrimaryReviewers(
+                    context.lastReviewError?.agentName,
+                    context.errors,
+                ),
             );
             return context;
         }
@@ -596,6 +662,13 @@ export class UpdateCommentsAndGenerateSummaryStage extends BasePipelineStage<Cod
                 context.linkedRepositoriesMetadata,
                 context.reviewWarnings,
                 !!context.onlyCustomAgent,
+                undefined,
+                extraLine,
+                context.prLevelCommentResults ?? [],
+                failedPrimaryReviewers(
+                    context.lastReviewError?.agentName,
+                    context.errors,
+                ),
             );
             return context;
         }
@@ -635,9 +708,60 @@ export class UpdateCommentsAndGenerateSummaryStage extends BasePipelineStage<Cod
                 reviewErrorCustomMessage,
                 context.reviewWarnings,
                 undefined,
+                failedPrimaryReviewers(
+                    context.lastReviewError?.agentName,
+                    context.errors,
+                ),
+                extraLine,
             );
         }
 
         return context;
+    }
+
+    /**
+     * The system notice of a degraded Ultra review: posted as a comment of
+     * its own, never through the final comment's settings or templates.
+     */
+    private async postUltraReviewNotice(
+        context: CodeReviewPipelineContext,
+    ): Promise<void> {
+        const ultra = context.ultra;
+        if (!ultra?.outcome || ultra.outcome === 'success') return;
+        try {
+            // The team's only signal of a degraded Ultra review: a transient
+            // code host failure is retried before it is given up.
+            await retryWithBackoff(
+                async () => {
+                    const posted =
+                        await this.codeManagementService.createIssueComment({
+                            organizationAndTeamData:
+                                context.organizationAndTeamData,
+                            repository: context.repository,
+                            prNumber: context.pullRequest?.number,
+                            body: ultraDegradedNotice(ultra, {
+                                repositoryName: context.repository?.name,
+                                prNumber: context.pullRequest?.number,
+                            }),
+                        });
+                    if (!posted) throw new UltraNoticeNotPostedError();
+                    return posted;
+                },
+                { maxAttempts: 3, shouldRetry: isTransientCodeHostError },
+            );
+        } catch (error) {
+            this.logger.error({
+                message: `Failed to post the Ultra review notice on PR#${context.pullRequest?.number}`,
+                context: this.stageName,
+                error,
+                metadata: {
+                    organizationId:
+                        context.organizationAndTeamData?.organizationId,
+                    teamId: context.organizationAndTeamData?.teamId,
+                    prNumber: context.pullRequest?.number,
+                    outcome: ultra.outcome,
+                },
+            });
+        }
     }
 }

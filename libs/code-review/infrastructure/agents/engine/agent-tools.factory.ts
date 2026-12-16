@@ -13,6 +13,13 @@ import {
     withoutSecretFileLines,
 } from '@libs/code-review/infrastructure/agents/engine/secret-files';
 import {
+    cutLongLines,
+    MAX_TOOL_LINE_CHARS,
+} from '@libs/code-review/infrastructure/agents/engine/long-lines';
+import { scanPrefix } from '@libs/common/utils/tool-output/scan-prefix';
+import { timeSync } from '@libs/core/infrastructure/activity/time-sync';
+import { beginToolActivity } from '@libs/core/infrastructure/activity/activity-registry';
+import {
     findProjectLevelTypeScriptErrors,
     hasLocatedTypeScriptDiagnostic,
     isProjectLevelTypeScriptLine,
@@ -22,6 +29,25 @@ import {
 const logger = createLogger('AgentTools');
 
 export const MAX_GREP_MATCHES = 50;
+
+/**
+ * A grep whose output was cut where every line read so far came from a
+ * secret file: there are matches, so "No matches found" would be false.
+ */
+export const PARTIAL_GREP_NO_VISIBLE_MATCH =
+    'Matches were found, but the part of the output that was read only had matches in secret files, which are not shown. Narrow the search with a path, a glob or a more specific regex.';
+
+/**
+ * A search stopped at the sandbox's output cap before it printed any match
+ * (its stderr filled the cap): whether anything matches is unknown.
+ */
+export const PARTIAL_GREP_STOPPED_EMPTY =
+    'The search was stopped at the output limit before it printed any match, so whether anything matches is unknown. Narrow the search with a path, a glob or a more specific regex.';
+
+/** Appended to a file-name list read from a cut search. */
+export const PARTIAL_NAMES_NOTE =
+    '... (the search output was cut: more files may match — narrow with a path or glob)';
+
 /**
  * Cap on distinct match GROUPS returned by the rg context search (groups are
  * separated by `--` lines under `-C`). Capping by match groups instead of raw
@@ -351,7 +377,7 @@ export function buildAgentTools(
             };
         }
         const cloned = await linkedRepoAccess.ensureCloned(repoArg.trim());
-        if (!cloned.ok) {
+        if (cloned.ok === false) {
             return { ok: false, error: cloned.error };
         }
         return {
@@ -453,7 +479,7 @@ export function buildAgentTools(
                 }
 
                 const linked = await resolveLinkedRoot(args.repo);
-                if (!linked.ok) return `Error: ${linked.error}`;
+                if (linked.ok === false) return `Error: ${linked.error}`;
 
                 // Linked-repo hop: run rg under the cloned root.
                 if (linked.rootPath) {
@@ -474,17 +500,29 @@ export function buildAgentTools(
                         // `-e` and `--`: a pattern or path starting with "-"
                         // is never read as an rg flag (`--pre` runs a command).
                         const cdCmd = `cd ${shSingleQuote(linked.rootPath)} && rg${globArg}${excludeTestsArgs}${modeArg} -e '${safePattern}' -- ${shSingleQuote(relForCd)}`;
-                        const { stdout, exitCode } =
+                        const { stdout, exitCode, truncated } =
                             await remoteCommands.exec(cdCmd);
-                        if (exitCode >= 2) {
+                        // A run stopped at the output cap carries the kill's
+                        // exit code; its partial output is still the answer.
+                        if (exitCode >= 2 && !truncated) {
                             return `Error searching linked repo ${linked.repository} for "${pattern}"`;
                         }
                         // Secret files leave before the cap, so their matches
-                        // never use up the result limit.
-                        const raw = withoutSecretFileLines(stdout).trim();
-                        if (exitCode === 1 || !raw) {
+                        // never use up the result limit. The filter reads a
+                        // bounded head only: rg -C 2 over a big repo can print
+                        // hundreds of MB, and the filter is synchronous.
+                        const { text: head, unread } = scanPrefix(stdout);
+                        const raw = withoutSecretFileLines(head).trim();
+                        const partial = unread > 0 || !!truncated;
+                        if (!raw && partial) {
+                            return head.trim()
+                                ? PARTIAL_GREP_NO_VISIBLE_MATCH
+                                : PARTIAL_GREP_STOPPED_EMPTY;
+                        }
+                        if ((exitCode === 1 && !truncated) || !raw) {
                             return `No matches found in linked repo ${linked.repository}.`;
                         }
+                        const more = partial ? '+' : '';
                         // Tag paths so the agent knows which repo they came from.
                         const tagged = raw
                             .split('\n')
@@ -495,10 +533,13 @@ export function buildAgentTools(
                             )
                             .join('\n');
                         if (namesOnly) {
-                            return tagged
+                            const names = tagged
                                 .split('\n')
                                 .slice(0, MAX_GREP_MATCHES)
                                 .join('\n');
+                            return partial
+                                ? `${names}\n${PARTIAL_NAMES_NOTE}`
+                                : names;
                         }
                         const groups = tagged.split(/\n--\n/);
                         if (groups.length > MAX_GREP_GROUPS) {
@@ -506,10 +547,12 @@ export function buildAgentTools(
                                 groups
                                     .slice(0, MAX_GREP_GROUPS)
                                     .join('\n--\n') +
-                                `\n... (${groups.length - MAX_GREP_GROUPS} more matches hidden — narrow with a more specific regex)`
+                                `\n... (${groups.length - MAX_GREP_GROUPS}${more} more matches hidden — narrow with a more specific regex)`
                             );
                         }
-                        return tagged;
+                        return partial
+                            ? `${tagged}\n... (more matches hidden — narrow with a more specific regex)`
+                            : tagged;
                     } catch (err) {
                         // Kody rule: never swallow — the agent sees the string,
                         // operators need the log (repo + pattern for tracing).
@@ -542,7 +585,7 @@ export function buildAgentTools(
                         // `-e` and `--`: a pattern or path starting with "-"
                         // is never read as an rg flag (`--pre` runs a command).
                         const cmd = `rg${globArg}${excludeTestsArgs}${modeArg} -e '${safePattern}' -- '${safePath}'`;
-                        const { stdout, exitCode } =
+                        const { stdout, exitCode, truncated } =
                             await remoteCommands.exec(cmd);
                         // exit code 1 with "not allowed" = blocked by sandbox, fall through to fallback
                         if (exitCode === 1 && stdout.includes('not allowed')) {
@@ -554,25 +597,43 @@ export function buildAgentTools(
                         // no-match (exit 1); fall through to the fallback so the
                         // model gets a real error rather than a misleading
                         // "No matches found."
-                        if (exitCode >= 2) {
+                        // A run stopped at the output cap carries the kill's
+                        // exit code: read what it printed instead of falling
+                        // back to a second, full rg run.
+                        if (exitCode >= 2 && !truncated) {
                             throw new Error('rg error');
                         }
                         // Secret files leave before the cap, so their matches
-                        // never use up the result limit.
-                        const raw = withoutSecretFileLines(stdout).trim();
+                        // never use up the result limit. The filter reads a
+                        // bounded head only: rg -C 2 over a big repo can print
+                        // hundreds of MB, and the filter is synchronous.
+                        const { text: head, unread } = scanPrefix(stdout);
+                        const raw = withoutSecretFileLines(head).trim();
+                        const partial = unread > 0 || !!truncated;
+                        const more = partial ? '+' : '';
+                        // Matches exist, but none in the part that was read
+                        // survived the secret filter: not "no matches".
+                        if (!raw && partial) {
+                            return head.trim()
+                                ? PARTIAL_GREP_NO_VISIBLE_MATCH
+                                : PARTIAL_GREP_STOPPED_EMPTY;
+                        }
                         // exit code 1 = no matches (not an error)
-                        if (exitCode === 1 || !raw) {
+                        if ((exitCode === 1 && !truncated) || !raw) {
                             return withSubmoduleNote(
                                 'No matches found.',
                                 searchPath,
                             );
                         }
-                        if (exitCode === 0) {
+                        if (exitCode === 0 || truncated) {
                             if (namesOnly) {
-                                return raw
+                                const names = raw
                                     .split('\n')
                                     .slice(0, MAX_GREP_MATCHES)
                                     .join('\n');
+                                return partial
+                                    ? `${names}\n${PARTIAL_NAMES_NOTE}`
+                                    : names;
                             }
                             // Cap by match GROUPS (rg separates them with `--`
                             // under -C), not raw lines, so many distinct match
@@ -584,10 +645,12 @@ export function buildAgentTools(
                                     groups
                                         .slice(0, MAX_GREP_GROUPS)
                                         .join('\n--\n') +
-                                    `\n... (${groups.length - MAX_GREP_GROUPS} more matches hidden — narrow with a more specific regex, glob='*.ts', path=<subdir>, or excludeTests=true)`
+                                    `\n... (${groups.length - MAX_GREP_GROUPS}${more} more matches hidden — narrow with a more specific regex, glob='*.ts', path=<subdir>, or excludeTests=true)`
                                 );
                             }
-                            return raw;
+                            return partial
+                                ? `${raw}\n... (more matches hidden — narrow with a more specific regex, glob='*.ts', path=<subdir>, or excludeTests=true)`
+                                : raw;
                         }
                     } catch {
                         // rg not available, fall through to remoteCommands.grep
@@ -610,7 +673,13 @@ export function buildAgentTools(
                         searchPath,
                     );
                 }
-                result = withoutSecretFileLines(result);
+                // A bounded head only, as in the rg path above.
+                const scanned = scanPrefix(result);
+                const more = scanned.unread > 0 ? '+' : '';
+                result = withoutSecretFileLines(scanned.text);
+                if (!result.trim() && scanned.unread > 0) {
+                    return PARTIAL_GREP_NO_VISIBLE_MATCH;
+                }
                 if (namesOnly) {
                     // The note has to come BEFORE the file-name mapping, and
                     // on the SAME predicate the note itself uses. An empty
@@ -637,13 +706,18 @@ export function buildAgentTools(
                                 .filter(Boolean),
                         ),
                     ];
-                    return files.slice(0, MAX_GREP_MATCHES).join('\n');
+                    const names = files.slice(0, MAX_GREP_MATCHES).join('\n');
+                    return scanned.unread > 0
+                        ? `${names}\n${PARTIAL_NAMES_NOTE}`
+                        : names;
                 }
                 const lines = result.split('\n');
                 if (lines.length > MAX_GREP_MATCHES) {
                     result =
                         lines.slice(0, MAX_GREP_MATCHES).join('\n') +
-                        `\n... (${lines.length - MAX_GREP_MATCHES} more matches hidden — narrow with a more specific regex, glob='*.ts', path=<subdir>, or excludeTests=true)`;
+                        `\n... (${lines.length - MAX_GREP_MATCHES}${more} more matches hidden — narrow with a more specific regex, glob='*.ts', path=<subdir>, or excludeTests=true)`;
+                } else if (scanned.unread > 0) {
+                    result += `\n... (more matches hidden — narrow with a more specific regex, glob='*.ts', path=<subdir>, or excludeTests=true)`;
                 }
                 return withSubmoduleNote(result, searchPath);
             },
@@ -708,14 +782,14 @@ export function buildAgentTools(
                 }
 
                 const linked = await resolveLinkedRoot(args.repo);
-                if (!linked.ok) return `Error: ${linked.error}`;
+                if (linked.ok === false) return `Error: ${linked.error}`;
 
                 // Linked-repo hop: the provider's own read, rooted at the
                 // clone, refuses a symlink and a path that leaves it, exactly
                 // as it does for the PR's repository.
                 if (linked.rootPath) {
                     const target = safeLinkedPath(linked.rootPath, filePath);
-                    if (!target.ok) return `Error: ${target.error}`;
+                    if (target.ok === false) return `Error: ${target.error}`;
                     try {
                         const stdout = await remoteCommands.read(
                             filePath,
@@ -866,14 +940,14 @@ export function buildAgentTools(
                 const depth = Math.min(args.maxDepth || args.max_depth || 2, 4);
 
                 const linked = await resolveLinkedRoot(args.repo);
-                if (!linked.ok) return `Error: ${linked.error}`;
+                if (linked.ok === false) return `Error: ${linked.error}`;
 
                 if (linked.rootPath) {
                     if (!remoteCommands.exec) {
                         return 'Error: sandbox exec unavailable for linked-repo listDir';
                     }
                     const target = safeLinkedPath(linked.rootPath, dirPath);
-                    if (!target.ok) return `Error: ${target.error}`;
+                    if (target.ok === false) return `Error: ${target.error}`;
                     try {
                         const { stdout } = await remoteCommands.exec(
                             `find ${shSingleQuote(target.abs)} -maxdepth ${depth} -type f`,
@@ -1041,14 +1115,37 @@ export function buildAgentTools(
                                     ? safePattern
                                     : `*${safePattern}*`;
                             const findCmd = `find '${safePath}' -type f -iname '${globPattern}'`;
-                            const { stdout, exitCode } =
+                            const { stdout, exitCode, truncated } =
                                 await remoteCommands.exec(findCmd);
                             // Same guard as fd: only return on a clean exit so a
                             // find error (or missing binary) falls through to the
                             // listDir fallback instead of being returned as data.
-                            if (exitCode === 0 && stdout.trim()) {
+                            // A walk the exec cap stopped (exit -1) found more
+                            // than 30 files already: the listDir fallback below
+                            // filters literally and would answer "No files
+                            // matching" for a glob such as *.test.ts.
+                            if (exitCode === 0 && !truncated && stdout.trim()) {
                                 const lines = stdout.trim().split('\n');
                                 return lines.slice(0, 30).join('\n');
+                            }
+                            if (truncated) {
+                                // The cut can end mid-name, and stderr counts
+                                // toward the cap too: keep whole names (a last
+                                // one without its newline may be cut), and say
+                                // the list may be short when it is.
+                                const lines = stdout.split('\n');
+                                const whole = lines
+                                    .slice(0, -1)
+                                    .filter((line) => line.trim());
+                                if (whole.length >= 30) {
+                                    return whole.slice(0, 30).join('\n');
+                                }
+                                // Not "no match": the walk was stopped before
+                                // it could say, and the literal listDir
+                                // fallback below cannot match a glob.
+                                return whole.length > 0
+                                    ? `${whole.join('\n')}\n${PARTIAL_NAMES_NOTE}`
+                                    : `The search for "${pattern}" was cut before it listed a whole file name — narrow it with a path or glob.`;
                             }
                         } catch {
                             // find also failed, fall through to listDir
@@ -1839,7 +1936,8 @@ fi
         );
     }
 
-    guardSecretFiles(tools);
+    guardSecretFiles(tools, repositoryFullName);
+    trackToolActivity(tools);
 
     logger.log({
         message: `[AGENT-TOOLS] registered=${Object.keys(tools).join(',')} gitHubToken=${gitHubToken ? 'yes' : 'no'}`,
@@ -1850,13 +1948,60 @@ fi
 }
 
 /**
+ * Argument fields that say which call it was, in a few words. Never the
+ * agent's search text (pattern, regex, query, functionName): it can quote a
+ * secret or code from the diff, and this summary reaches the stall report
+ * and the BetterStack alert.
+ */
+const ACTIVITY_ARG_KEYS = [
+    'path',
+    'filePath',
+    'file',
+    'directory',
+    'dir',
+    'glob',
+    'repo',
+    'startLine',
+    'endLine',
+];
+
+/**
+ * Every tool call is marked in flight for the job running it, so a stall
+ * report names the call that froze the worker (activity-registry.ts).
+ * Outermost wrapper: it covers the secret filter and the line cut too.
+ */
+function trackToolActivity(tools: Record<string, any>): void {
+    for (const [name, tool] of Object.entries(tools)) {
+        if (!tool || typeof tool.execute !== 'function') continue;
+        const execute = tool.execute;
+        tool.execute = async (args: any, ...rest: unknown[]) => {
+            const summary = ACTIVITY_ARG_KEYS.filter(
+                (k) => args?.[k] !== undefined && args?.[k] !== '',
+            )
+                .map((k) => `${k}=${String(args[k]).slice(0, 120)}`)
+                .join(' ');
+            const end = beginToolActivity(name, summary);
+            try {
+                return await execute(args, ...rest);
+            } finally {
+                end();
+            }
+        };
+    }
+}
+
+/**
  * No tool returns the content of a secret file the repository committed
  * (secret-files.ts): it would reach the model provider and the trace. The
  * readers refuse the path, and search output drops the file's lines, on
  * every route a tool takes (linked repositories, sandbox rg, the provider's
  * grep).
  */
-function guardSecretFiles(tools: Record<string, any>): void {
+function guardSecretFiles(
+    tools: Record<string, any>,
+    /** The reviewed repository, named in the long-line warning. */
+    repositoryFullName?: string,
+): void {
     for (const name of ['readFile', 'readReference']) {
         const tool = tools[name];
         if (!tool) continue;
@@ -1884,7 +2029,42 @@ function guardSecretFiles(tools: Record<string, any>): void {
                 return secretFileRefusal(searchPath);
             }
             const out = await execute(args);
-            return typeof out === 'string' ? withoutSecretFileLines(out) : out;
+            if (typeof out !== 'string') return out;
+            // Secret lines leave first, on the whole line; then no line the
+            // agent gets is longer than MAX_TOOL_LINE_CHARS.
+            const capped = timeSync(
+                'code-review tool output (secret filter, line cut)',
+                () => cutLongLines(withoutSecretFileLines(out)),
+                () => ({ tool: name, outputChars: out.length }),
+            );
+            if (capped.cut > 0) {
+                // The trace of a search that returned a huge line: which
+                // search, so the file behind it can be found.
+                logger.warn({
+                    message: `[AGENT-TOOLS] ${name} returned ${capped.cut} line(s) longer than ${MAX_TOOL_LINE_CHARS} characters; cut before the agent`,
+                    context: 'agent-tools.factory',
+                    metadata: {
+                        tool: name,
+                        // The files behind the long lines, not the
+                        // agent's pattern: a pattern can quote a secret or
+                        // code from the diff.
+                        files: capped.files,
+                        path: searchPath.slice(0, 300),
+                        glob: args?.glob
+                            ? String(args.glob).slice(0, 200)
+                            : undefined,
+                        // A linked repository when the call named one, else
+                        // the reviewed repository.
+                        repository: String(
+                            args?.repo || repositoryFullName || '',
+                        ).slice(0, 200),
+                        outputChars: out.length,
+                        longestLine: capped.longest,
+                        linesCut: capped.cut,
+                    },
+                });
+            }
+            return capped.text;
         };
     }
 }

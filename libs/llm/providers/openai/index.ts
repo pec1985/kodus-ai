@@ -24,6 +24,7 @@ import { registerProvider } from '../kernel/registry';
 import { isOpenAiReasoner, openaiReasoningConfig } from './reasoning';
 import { OPENAI_API_BASE_URL, isAzureOpenAiHost } from './endpoint';
 import { notStoredByOpenAi } from './not-stored';
+import { openAiPrefixCacheHint } from './prompt-cache';
 import { openAiModelListing } from './listing';
 import type {
     ModelCapabilities,
@@ -36,16 +37,14 @@ import type {
 import type { TemperaturePolicy } from '../kernel/model-types';
 import {
     resolveCompatibleReasoningTraits,
+    reasonsWithNoLevelSent,
     compatibleTemperaturePolicy,
     isCompatibleReasoner,
     compatibleEffortValue,
     type ModelReasoningTraits,
     type StructuredOutputMode,
 } from '../kernel/reasoning-traits';
-import {
-    normalizeSdkResult,
-    normalizeSdkUsage,
-} from '../kernel/usage';
+import { normalizeSdkResult, normalizeSdkUsage } from '../kernel/usage';
 import { reasoningEffortFromWire } from '../kernel/override-wire-spelling';
 import { EFFORT_TO_BUDGET } from '../kernel/effort-budget';
 
@@ -79,11 +78,19 @@ export const openaiModule: ProviderModule = {
         // central family resolver (single source).
         const reasoner = isOpenAiReasoner(model);
         const reasoningConfig = openaiReasoningConfig(model);
+        // Native OpenAI reasoners OR a recognized compatible-family reasoner
+        // (Kimi/GLM/DeepSeek served over openai_compatible — those ids never
+        // appear on native OpenAI, so the OR is transport-safe).
+        const supportsReasoning =
+            !!reasoningConfig || isCompatibleReasoner(model);
+        // Offers no level, yet the model reasons on every call and none is
+        // sent (MiniMax M3.1 through a compatible gateway).
+        const alwaysOn =
+            !supportsReasoning &&
+            reasonsWithNoLevelSent(resolveCompatibleReasoningTraits(model));
         return {
-            // Native OpenAI reasoners OR a recognized compatible-family reasoner
-            // (Kimi/GLM/DeepSeek served over openai_compatible — those ids never
-            // appear on native OpenAI, so the OR is transport-safe).
-            supportsReasoning: !!reasoningConfig || isCompatibleReasoner(model),
+            supportsReasoning,
+            ...(alwaysOn ? { reasoningAlwaysOn: true } : {}),
             reasoningConfig,
             // Provider-level execution capabilities (01-04; per-model refinement
             // is a follow-up — note capabilities(model) can't see openai vs
@@ -134,7 +141,10 @@ export const openaiModule: ProviderModule = {
             : 'json_object';
     },
 
-    build(cfg: ProviderBuildConfig, opts?: ProviderBuildOptions): LanguageModel {
+    build(
+        cfg: ProviderBuildConfig,
+        opts?: ProviderBuildOptions,
+    ): LanguageModel {
         // apiKey is already DECRYPTED by the caller (byok-to-vercel).
         const apiKey = cfg.apiKey;
         const baseURL = cfg.baseURL;
@@ -183,10 +193,7 @@ export const openaiModule: ProviderModule = {
                               if (!('max_tokens' in body)) {
                                   return body;
                               }
-                              const {
-                                  max_tokens: maxTokens,
-                                  ...rest
-                              } = body;
+                              const { max_tokens: maxTokens, ...rest } = body;
                               return {
                                   ...rest,
                                   max_completion_tokens: maxTokens,
@@ -324,6 +331,8 @@ export const openaiModule: ProviderModule = {
         }
         return { openai: { reasoningEffort: effort } };
     },
+
+    prefixCacheHint: openAiPrefixCacheHint,
 
     // Per-model reasoning facts. openai_compatible thinking models (Kimi/DeepSeek)
     // come from the shared table; native OpenAI reasons on the o-series/gpt-5 line

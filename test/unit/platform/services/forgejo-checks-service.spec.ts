@@ -1,3 +1,4 @@
+import { KODY_CHECK_RUN_NAME } from '@libs/core/infrastructure/pipeline/interfaces/checks-adapter.interface';
 import {
     CheckConclusion,
     CheckStatus,
@@ -16,11 +17,17 @@ jest.mock('@libs/core/log/logger', () => ({
 
 jest.mock('@llamaduck/forgejo-ts', () => ({
     repoCreateStatus: jest.fn().mockResolvedValue({ data: { id: 42 } }),
+    repoGetCombinedStatusByRef: jest.fn(),
 }));
 
-import { repoCreateStatus } from '@llamaduck/forgejo-ts';
+import {
+    repoCreateStatus,
+    repoGetCombinedStatusByRef,
+} from '@llamaduck/forgejo-ts';
+import { createClient } from '@llamaduck/forgejo-ts/client';
 
 const mockRepoCreateStatus = repoCreateStatus as jest.Mock;
+const mockRepoGetCombinedStatusByRef = repoGetCombinedStatusByRef as jest.Mock;
 
 describe('ForgejoChecksService', () => {
     let service: ForgejoChecksService;
@@ -52,7 +59,7 @@ describe('ForgejoChecksService', () => {
         service = new ForgejoChecksService({
             getAuthDetails: mockGetAuthDetails,
             createForgejoClient: mockCreateForgejoClient,
-        } as unknown as Parameters<typeof ForgejoChecksService>[0]);
+        } as unknown as ConstructorParameters<typeof ForgejoChecksService>[0]);
     });
 
     describe('createCheckRun', () => {
@@ -62,7 +69,7 @@ describe('ForgejoChecksService', () => {
                 repository: mockRepository,
                 headSha: 'abc123def456',
                 status: CheckStatus.IN_PROGRESS,
-                name: 'kodus-code-review',
+                name: KODY_CHECK_RUN_NAME,
                 output: {
                     title: 'Code Review In Progress',
                     summary: 'Analyzing changes...',
@@ -81,7 +88,8 @@ describe('ForgejoChecksService', () => {
                         state: 'pending',
                         context: 'Kodus Code Review',
                         description: 'Code Review In Progress',
-                        target_url: 'https://git.example.com/myorg/myrepo/commit/abc123def456',
+                        target_url:
+                            'https://git.example.com/myorg/myrepo/commit/abc123def456',
                     }),
                 }),
             );
@@ -137,6 +145,76 @@ describe('ForgejoChecksService', () => {
         });
     });
 
+    describe('isCheckRunOpen', () => {
+        const params = {
+            organizationAndTeamData: mockOrganizationAndTeamData,
+            repository: mockRepository,
+            checkRunId: 'sha:abc123def456',
+        };
+
+        const statuses = (...entries: Array<[string, string]>) => ({
+            data: {
+                statuses: entries.map(([context, status]) => ({
+                    context,
+                    status,
+                })),
+            },
+        });
+
+        it.each([
+            ['pending', true],
+            ['success', false],
+            ['failure', false],
+        ])('reads a %s Kodus status as open: %s', async (status, open) => {
+            mockRepoGetCombinedStatusByRef.mockResolvedValue(
+                statuses(
+                    ['ci/build', 'pending'],
+                    ['Kodus Code Review', status],
+                ),
+            );
+
+            await expect(service.isCheckRunOpen(params)).resolves.toBe(open);
+            expect(mockRepoGetCombinedStatusByRef).toHaveBeenCalledWith({
+                client: {},
+                throwOnError: true,
+                path: {
+                    owner: 'myorg',
+                    repo: 'myrepo',
+                    ref: 'abc123def456',
+                },
+            });
+        });
+
+        it('reads a commit with no Kodus status as closed', async () => {
+            mockRepoGetCombinedStatusByRef.mockResolvedValue(
+                statuses(['ci/build', 'pending']),
+            );
+
+            await expect(service.isCheckRunOpen(params)).resolves.toBe(false);
+        });
+
+        it('cannot tell without the head SHA in the id', async () => {
+            await expect(
+                service.isCheckRunOpen({ ...params, checkRunId: 42 }),
+            ).resolves.toBeNull();
+            expect(mockRepoGetCombinedStatusByRef).not.toHaveBeenCalled();
+        });
+
+        it('cannot tell without auth details', async () => {
+            mockGetAuthDetails.mockResolvedValue(null);
+
+            await expect(service.isCheckRunOpen(params)).resolves.toBeNull();
+        });
+
+        it('cannot tell when Forgejo does not answer', async () => {
+            mockRepoGetCombinedStatusByRef.mockRejectedValue(
+                new Error('ECONNRESET'),
+            );
+
+            await expect(service.isCheckRunOpen(params)).resolves.toBeNull();
+        });
+    });
+
     describe('updateCheckRun', () => {
         it('should repost with success state and "Code Review Complete" description', async () => {
             const result = await service.updateCheckRun({
@@ -159,7 +237,8 @@ describe('ForgejoChecksService', () => {
                         state: 'success',
                         context: 'Kodus Code Review',
                         description: 'Code Review Complete',
-                        target_url: 'https://git.example.com/myorg/myrepo/commit/abc123def456',
+                        target_url:
+                            'https://git.example.com/myorg/myrepo/commit/abc123def456',
                     }),
                 }),
             );
@@ -180,13 +259,14 @@ describe('ForgejoChecksService', () => {
                     body: expect.objectContaining({
                         state: 'failure',
                         description: 'Code Review Failed',
-                        target_url: 'https://git.example.com/myorg/myrepo/commit/abc123',
+                        target_url:
+                            'https://git.example.com/myorg/myrepo/commit/abc123',
                     }),
                 }),
             );
         });
 
-        it('should repost with warning state for neutral conclusion', async () => {
+        it('posts a partial review as success so a required check still passes', async () => {
             const result = await service.updateCheckRun({
                 organizationAndTeamData: mockOrganizationAndTeamData,
                 repository: mockRepository,
@@ -199,8 +279,28 @@ describe('ForgejoChecksService', () => {
             expect(mockRepoCreateStatus).toHaveBeenCalledWith(
                 expect.objectContaining({
                     body: expect.objectContaining({
-                        state: 'warning',
+                        state: 'success',
                         description: 'Code Review Completed with Warnings',
+                    }),
+                }),
+            );
+        });
+
+        it('posts a skipped review as success with the skipped description', async () => {
+            const result = await service.updateCheckRun({
+                organizationAndTeamData: mockOrganizationAndTeamData,
+                repository: mockRepository,
+                checkRunId: 'sha:abc123',
+                status: CheckStatus.COMPLETED,
+                conclusion: CheckConclusion.SKIPPED,
+            });
+
+            expect(result).toBe(true);
+            expect(mockRepoCreateStatus).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    body: expect.objectContaining({
+                        state: 'success',
+                        description: 'Code Review Skipped',
                     }),
                 }),
             );
@@ -252,8 +352,19 @@ describe('ForgejoChecksService', () => {
             expect(result).toBe(false);
         });
 
-        it('should return false on API error', async () => {
-            mockRepoCreateStatus.mockRejectedValue(new Error('Network error'));
+        it('returns false when the Forgejo SDK cannot post the status', async () => {
+            mockRepoCreateStatus.mockImplementationOnce(
+                jest.requireActual('@llamaduck/forgejo-ts').repoCreateStatus,
+            );
+            const transport = jest
+                .fn()
+                .mockRejectedValue(new Error('Network error'));
+            mockCreateForgejoClient.mockReturnValue(
+                createClient({
+                    baseURL: mockAuthDetail.host,
+                    adapter: transport,
+                }),
+            );
 
             const result = await service.updateCheckRun({
                 organizationAndTeamData: mockOrganizationAndTeamData,
@@ -263,6 +374,7 @@ describe('ForgejoChecksService', () => {
                 conclusion: CheckConclusion.SUCCESS,
             });
 
+            expect(transport).toHaveBeenCalledTimes(1);
             expect(result).toBe(false);
         });
     });

@@ -62,6 +62,9 @@ export type BYOKRouting = {
     defaultModelId?: string;
     /** Fallback model id when the resolved tier fails the capability gate. */
     fallbackModelId?: string;
+    /** The three models an Ultra review runs on, in order; an empty string
+     *  is a slot not picked yet. */
+    ultraModelIds?: string[];
 };
 
 export type BYOKConfig = {

@@ -12,8 +12,10 @@ import {
     SecurityScanSpend,
     SecurityScanStatus,
 } from '../domain/security-scan.types';
+import type { SecurityScanMode } from '../domain/coverage-ledger';
+import { RELEASE_INDEX } from '@libs/core/infrastructure/database/mongo/release-indexes/release-index-definitions';
 
-@Schema({ collection: 'security_scans', timestamps: true, autoIndex: true })
+@Schema({ collection: 'security_scans', timestamps: true })
 export class SecurityScanModel extends CoreDocument {
     @Prop({ type: String, required: true })
     public organizationId: string;
@@ -82,6 +84,21 @@ export class SecurityScanModel extends CoreDocument {
     @Prop({ type: String })
     public modelName?: string;
 
+    @Prop({ type: String })
+    public modelId?: string;
+
+    @Prop({ type: Boolean })
+    public includeLinkedRepositories?: boolean;
+
+    @Prop({ type: Object })
+    public contractReport?: import('../domain/rabbit-contract').RabbitContractReport;
+
+    @Prop({ type: String })
+    public mode?: SecurityScanMode;
+
+    @Prop({ type: String })
+    public scheduleId?: string;
+
     @Prop({ type: Object })
     public requestedBy?: { userId?: string; email?: string };
 
@@ -114,16 +131,13 @@ export class SecurityScanModel extends CoreDocument {
 export const SecurityScanSchema =
     SchemaFactory.createForClass(SecurityScanModel);
 
+// Defined in release-index-definitions.ts, which the index migration builds too.
 SecurityScanSchema.index(
-    { 'organizationId': 1, 'repository.id': 1, 'createdAt': -1 },
-    { name: 'organization_repository_recent' },
+    RELEASE_INDEX.securityScansRecent.key,
+    RELEASE_INDEX.securityScansRecent.options,
 );
 
 SecurityScanSchema.index(
-    { activeKey: 1 },
-    {
-        name: 'one_active_scan_per_repository',
-        unique: true,
-        partialFilterExpression: { activeKey: { $exists: true } },
-    },
+    RELEASE_INDEX.oneActiveScanPerRepository.key,
+    RELEASE_INDEX.oneActiveScanPerRepository.options,
 );

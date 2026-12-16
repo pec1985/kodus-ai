@@ -20,9 +20,11 @@ import {
     TooltipContent,
     TooltipTrigger,
 } from "@components/ui/tooltip";
+import { TruncateStart } from "@components/ui/truncate-start";
 import {
     AlertTriangleIcon,
     BotIcon,
+    FlaskConicalIcon,
     ChevronsUpDownIcon,
     FileTextIcon,
     GitPullRequestIcon,
@@ -30,6 +32,7 @@ import {
     MessageSquareIcon,
     ShieldAlertIcon,
     ShieldCheckIcon,
+    SparklesIcon,
     type LucideIcon,
 } from "lucide-react";
 import { cn } from "src/core/utils/components";
@@ -163,12 +166,10 @@ export const ModelCombobox = ({
                             const selected = model.id === value;
 
                             const label = (
-                                <span
-                                    dir="rtl"
+                                <TruncateStart
                                     title={model.label}
-                                    style={{ textAlign: "left" }}
                                     className={cn(
-                                        "min-w-0 truncate",
+                                        "min-w-0",
                                         !gate.ok
                                             ? "text-text-tertiary"
                                             : selected
@@ -176,7 +177,7 @@ export const ModelCombobox = ({
                                               : undefined,
                                     )}>
                                     {model.label || model.id}
-                                </span>
+                                </TruncateStart>
                             );
 
                             // The CommandItem must be a DIRECT child of the
@@ -245,6 +246,7 @@ export const TaskModelControl = ({
     taskOverrides,
     onChange,
     disabled = false,
+    compact = false,
     label,
 }: {
     task: LlmTask;
@@ -253,6 +255,7 @@ export const TaskModelControl = ({
     taskOverrides: Partial<Record<LlmTask, string>>;
     onChange: (task: LlmTask, modelId: string | undefined) => void;
     disabled?: boolean;
+    compact?: boolean;
     label?: string;
 }) => {
     // Flat inheritance: with no override of its own, the task runs the org default.
@@ -289,6 +292,9 @@ export const TaskModelControl = ({
     // provider even when the value is inherited.
     const inheritedLabel = modelLabelFor(models, inheritedId);
     const inheritedOptionLabel = `Use default · ${inheritedLabel}`;
+    const triggerLabel = isCustom
+        ? (overrideModel?.label ?? "Unavailable model")
+        : inheritedOptionLabel;
 
     // The default model is already reachable via the "Use default" row — don't
     // ALSO list it as a standalone pick (picking it explicitly just collapses
@@ -323,39 +329,38 @@ export const TaskModelControl = ({
                 trigger={
                     <Button
                         variant="helper"
-                        size="md"
+                        size={compact ? "sm" : "md"}
                         role="combobox"
                         aria-label={label}
                         disabled={disabled}
-                        className="w-full max-w-full min-w-0 justify-between gap-2 sm:min-w-56"
+                        className={
+                            compact
+                                ? cn(
+                                      "min-h-9 w-full min-w-0 justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors",
+                                      isCustom
+                                          ? "bg-card-lv2 border-card-lv3/70 text-text-primary border font-medium"
+                                          : "bg-card-lv2/35 border-card-lv3/45 text-text-secondary hover:bg-card-lv2/70 hover:border-card-lv3/70 border font-normal",
+                                  )
+                                : "w-full max-w-full min-w-0 justify-between gap-2 sm:min-w-56"
+                        }
                         rightIcon={
-                            <ChevronsUpDownIcon className="-mr-1 opacity-50" />
+                            <ChevronsUpDownIcon className="-mr-1 shrink-0 opacity-50" />
                         }>
                         <span className="flex min-w-0 items-center gap-2">
                             <ProviderAvatar
                                 provider={effectiveModel?.provider}
                             />
-                            <span
-                                dir="rtl"
-                                title={
-                                    isCustom
-                                        ? overrideModel
-                                            ? modelLabelFor(models, overrideId)
-                                            : "Unavailable model"
-                                        : inheritedOptionLabel
-                                }
-                                style={{ textAlign: "left" }}
+                            <TruncateStart
+                                title={triggerLabel}
                                 className={
                                     isCustom
-                                        ? "text-text-primary truncate"
-                                        : "text-text-tertiary truncate font-normal"
+                                        ? "text-text-primary"
+                                        : compact
+                                          ? "text-text-secondary"
+                                          : "text-text-tertiary font-normal"
                                 }>
-                                {isCustom
-                                    ? overrideModel
-                                        ? modelLabelFor(models, overrideId)
-                                        : "Unavailable model"
-                                    : inheritedOptionLabel}
-                            </span>
+                                {triggerLabel}
+                            </TruncateStart>
                         </span>
                     </Button>
                 }
@@ -394,14 +399,17 @@ const AGENT_CARDS: AgentCard[] = [
         ],
     },
     {
-        // Kody Rules routes ONE user-configurable task (kodyRulesReview) — rule
-        // generation always inherits the default (TASK_ROUTING_FALLBACK →
-        // codeReview). So it's a plain card, not a group with a lone "Review"
-        // sub-row that read as redundant.
+        // Enforcing the rules during a review. Learning and upkeep of the
+        // rules route separately, on the Rule Generation card below.
         task: "kodyRulesReview",
         Icon: ListChecksIcon,
         title: "Kody Rules",
         desc: "Applies your curated code-style rule packs.",
+    },
+    {
+        task: "ruleGeneration",
+        Icon: SparklesIcon,
+        title: "Rule Generation",
     },
     {
         task: "prSummary",
@@ -429,6 +437,11 @@ const AGENT_CARDS: AgentCard[] = [
         task: "securityScan",
         Icon: ShieldAlertIcon,
         title: "Deep scan",
+    },
+    {
+        task: "runtime",
+        Icon: FlaskConicalIcon,
+        title: "Proof",
     },
 ];
 

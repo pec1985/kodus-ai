@@ -153,6 +153,25 @@ describe('independent risk configuration validation', () => {
             }),
         ).toEqual([]);
     });
+    it('stores risk criteria as parsed: trimmed ids, no unknown keys', async () => {
+        const dto = plainToInstance(CreateOrUpdateCodeReviewParameterDto, {
+            organizationAndTeamData: { teamId: 'team-1' },
+            configValue: {
+                riskCriteria: [
+                    { id: ' kodus-data ', enabled: false, source: 'kodus' },
+                ],
+            },
+        });
+        expect(
+            await validate(dto, {
+                whitelist: true,
+                forbidNonWhitelisted: true,
+            }),
+        ).toEqual([]);
+        expect((dto.configValue as any).riskCriteria).toEqual([
+            { id: 'kodus-data', enabled: false },
+        ]);
+    });
     it('accepts a routing delta without resetting the inherited other result', async () => {
         expect(
             await errorsFor({ riskReviewRouting: { noRisk: 'heavy' } }),
@@ -164,6 +183,7 @@ describe('independent risk configuration validation', () => {
     it.each([
         { riskCriteria: [{ ...criterion, instructions: 42 }] },
         { riskCriteria: [criterion, criterion] },
+        { riskCriteria: [{ id: 'kodus-securty', enabled: false }] },
         { riskCriteria: [{ ...criterion, includedFiles: '**/*.ts' }] },
         { riskCriteria: [{ ...criterion, includedFiles: ['src/['] }] },
         { riskCriteria: [{ ...criterion, excludedFiles: ['!src/**'] }] },
@@ -179,4 +199,117 @@ describe('independent risk configuration validation', () => {
             expect((await errorsFor(config)).length).toBeGreaterThan(0);
         },
     );
+});
+
+/**
+ * #2576: the organization-wide `conversation.implicitReplies` opt-out has to
+ * survive the API's own pipe - `transform`, `whitelist` and
+ * `forbidNonWhitelisted` - or the settings endpoint answers 400 before the
+ * value is ever stored.
+ */
+describe('CreateOrUpdateCodeReviewParameterDto — conversation.implicitReplies', () => {
+    const pipe = new ValidationPipe({
+        transform: true,
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transformOptions: { enableImplicitConversion: true },
+    });
+    const through = (configValue: Record<string, unknown>) =>
+        pipe.transform(
+            {
+                organizationAndTeamData: { teamId: 'team-1' },
+                configValue,
+            },
+            {
+                type: 'body',
+                metatype: CreateOrUpdateCodeReviewParameterDto,
+            },
+        );
+
+    it('accepts the opt-out through the API pipe', async () => {
+        const result = await through({
+            conversation: { implicitReplies: false },
+        });
+
+        expect(result.configValue.conversation).toEqual({
+            implicitReplies: false,
+        });
+    });
+
+    it('rejects a key the nested conversation config does not declare', async () => {
+        const response = await through({
+            conversation: { implicitReplies: false, answerEveryone: true },
+        }).catch((error) => error.getResponse());
+
+        // Before the nested DTO existed the pipe rejected the whole
+        // `conversation` object without ever naming the key inside it, so
+        // asserting the key is what pins the declaration.
+        expect(JSON.stringify(response)).toContain('answerEveryone');
+    });
+
+    const rejection = async (configValue: Record<string, unknown>) => {
+        try {
+            await through(configValue);
+        } catch (error) {
+            return (error as { getResponse: () => unknown }).getResponse();
+        }
+        throw new Error('expected the pipe to reject');
+    };
+
+    // Implicit conversion turned these strings into `true`: the request
+    // returned 201 and erased a stored opt-out. `0` was stored as `false`.
+    it.each([['false'], ['no'], ['off'], ['true'], [0], [1], [null]])(
+        'rejects a non-boolean implicitReplies (%j)',
+        async (value) => {
+            await expect(
+                rejection({ conversation: { implicitReplies: value } }),
+            ).resolves.toEqual({
+                statusCode: 400,
+                message: [
+                    'configValue.conversation.implicitReplies must be a boolean value',
+                ],
+                error: 'Bad Request',
+            });
+        },
+    );
+
+    it.each([
+        [
+            null,
+            [
+                'configValue.conversation must be an object',
+                'configValue.nested property conversation must be either object or array',
+            ],
+        ],
+        [
+            [{ implicitReplies: false }],
+            ['configValue.conversation must be an object'],
+        ],
+        [
+            'off',
+            [
+                'configValue.conversation must be an object',
+                'configValue.nested property conversation must be either object or array',
+            ],
+        ],
+    ])(
+        'rejects a conversation block that is not an object (%j)',
+        async (conversation, message) => {
+            await expect(rejection({ conversation })).resolves.toEqual({
+                statusCode: 400,
+                message,
+                error: 'Bad Request',
+            });
+        },
+    );
+
+    it('keeps an opt-in as the boolean true', async () => {
+        const result = await through({
+            conversation: { implicitReplies: true },
+        });
+
+        expect(result.configValue.conversation).toEqual({
+            implicitReplies: true,
+        });
+    });
 });

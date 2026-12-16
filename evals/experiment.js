@@ -99,6 +99,10 @@ function finderResult(raw, id = 'finder-recall') {
     };
 }
 
+// A Kody Rules case whose quality judge graded every finding: one that erred
+// would compare a side on fewer findings with nothing flagging it.
+const judgedAll = (c) => !!c.quality && !c.quality.judgeErrors;
+
 // The evals an experiment on a step runs: the one that answers whether the
 // change is better, and the ones that must not get worse. `smoke`: the wiring
 // smoke steps that load the step's production path; a PR that changes one of
@@ -132,6 +136,7 @@ const STEP_EVALS = {
     },
     'implementation-check': {
         smoke: ['implementation-check'],
+        files: require('./nightly-evals').byId('implementation-check').files,
         primary: {
             id: 'implementation-check',
             label: 'Verdicts right',
@@ -186,6 +191,53 @@ const STEP_EVALS = {
             // bugs, so what it ships must stay right too. Not worse beyond its
             // interval. A real bug the dataset does not list counts against it.
             derived: [{ id: 'finder-precision', label: 'Comments that were known bugs', question: 'Of the comments the review shipped, how many match a known bug?', hits: (c) => c.hits, total: (c) => (Number.isInteger(c.fpFindings) ? c.hits + c.fpFindings : NaN) }],
+        },
+        guards: [],
+    },
+    'kody-rules': {
+        // On demand only, never a PR's check: every case is a real review on a
+        // real model, and with --quality a judge call per finding on a site.
+        smoke: [],
+        primary: {
+            id: 'kody-rules',
+            label: 'Rule violations flagged',
+            run: ['evals/kody-rules/real-agent.js', '--runs=1', '--quality'],
+            question: 'Of the lines that break a team rule, how many does the Kody Rules agent flag?',
+            // Read from the same cases: flagging more lines would raise recall, so
+            // what it flags, where it stays quiet and what it says must hold too.
+            derived: [
+                { id: 'kody-line-precision', label: 'Flags on a real violation', question: 'Of the lines the agent flagged, how many break the rule?', hits: (c) => c.flagged - c.offSite, total: (c) => (Number.isInteger(c.flagged) && Number.isInteger(c.offSite) ? c.flagged : NaN) },
+                { id: 'kody-specificity', label: 'Clean files left alone', question: 'Of the files that break no rule, how many did the agent leave alone?', hits: (c) => c.cleanFiles - c.falseAlarms, total: (c) => (Number.isInteger(c.cleanFiles) && Number.isInteger(c.falseAlarms) ? c.cleanFiles : NaN) },
+                { id: 'kody-title-quality', label: 'Titles that name the problem', question: 'Of the findings on a real violation, how many have a title in the expected format that the judge says names the problem?', hits: (c) => c.quality?.titleOk, total: (c) => (judgedAll(c) ? c.quality.graded : NaN) },
+                { id: 'kody-fix-quality', label: 'Fixes the judge passes', question: 'Of the findings on a real violation, how many carry a fix the judge passes?', hits: (c) => c.quality?.fixPass, total: (c) => (judgedAll(c) ? c.quality.fixGraded : NaN) },
+            ],
+        },
+        guards: [
+            {
+                id: 'kody-rules-polyglot',
+                label: "Files outside the rule's language left alone",
+                run: ['evals/kody-rules/real-agent.js', '--runs=1', '--dataset=polyglot-cases'],
+                question: 'With a Ruby-only rule over Ruby, JavaScript and template PRs, how many files outside Ruby does the agent leave alone?',
+                read: (raw) => ({ ...raw, cases: (raw.cases || []).filter((c) => Number.isInteger(c.cleanFiles) && Number.isInteger(c.falseAlarms)).map((c) => ({ id: c.id, checks: 'Leaves every file outside the rule alone', hits: c.cleanFiles - c.falseAlarms, total: c.cleanFiles })) }),
+            },
+        ],
+    },
+    'repeat-check': {
+        // A PR's check only when it touches the gate itself (#2676): the files
+        // below, not every file the review loads, so an engine change elsewhere
+        // does not pay for it. 14 full reviews per side and run.
+        smoke: [],
+        files: [
+            'libs/code-review/infrastructure/agents/engine/repeat-check.ts',
+            'libs/code-review/infrastructure/adapters/services/pr-decision-store.service.ts',
+            'libs/code-review/domain/contracts/pr-decision-store.contract.ts',
+            'libs/common/utils/codeManagement/answered-review-threads.ts',
+        ],
+        primary: {
+            id: 'review-rounds',
+            label: 'Reversals and answered points held, guards posted',
+            run: ['evals/review-rounds/run.js', '--byok-reasoning=medium', '--judge=gemini-3-flash-preview', '--concurrency=6'],
+            question: 'Does a later round hold back the reversal of an applied suggestion and a point already answered in its thread, while still posting a real consequence or security hole?',
         },
         guards: [],
     },
@@ -462,7 +514,7 @@ function summaryMarkdown(x, { pct, pp }) {
 function affectedSteps(changed, filesOf, steps = STEP_EVALS) {
     const prod = new Set(changed.filter((f) => /^(libs|apps|packages)\//.test(f)));
     return Object.entries(steps)
-        .filter(([, plan]) => (plan.smoke || []).some((name) => filesOf(name).some((f) => prod.has(f))))
+        .filter(([, plan]) => (plan.files || []).some((f) => prod.has(f)) || (plan.smoke || []).some((name) => filesOf(name).some((f) => prod.has(f))))
         .map(([step]) => step);
 }
 

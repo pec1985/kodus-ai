@@ -11,12 +11,12 @@ import {
     render,
     screen,
     waitFor,
+    within,
 } from "@testing-library/react";
+import { FeatureFlagsProvider } from "src/app/(app)/settings/_components/context";
 import type { BYOKConfig } from "src/features/ee/byok/_types";
 
-import { FeatureFlagsProvider } from "src/app/(app)/settings/_components/context";
-
-import { OrganizationModels, OtherTaskModels } from "./organization-models";
+import { OrganizationModels } from "./organization-models";
 import {
     useOrganizationRouting,
     type OrganizationRoutingController,
@@ -105,15 +105,20 @@ const metadata = (value: BYOKConfig): LLMConfigStatus => ({
 function Harness({
     canEdit = true,
     heavyAllowed = true,
+    ultraAllowed = false,
+    ultraInUse = false,
 }: {
     canEdit?: boolean;
     heavyAllowed?: boolean;
+    ultraAllowed?: boolean;
+    ultraInUse?: boolean;
 }) {
     const controller = useOrganizationRouting({
         teamId: "team",
         enabled: true,
         canEdit,
         status,
+        ultraInUse,
     });
     useEffect(() => {
         latest = controller;
@@ -125,11 +130,7 @@ function Harness({
                 controller={controller}
                 canEdit={canEdit}
                 heavyAllowed={heavyAllowed}
-            />
-            <OtherTaskModels
-                controller={controller}
-                canEdit={canEdit}
-                heavyAllowed={heavyAllowed}
+                ultraAllowed={ultraAllowed}
             />
             <button
                 disabled={
@@ -156,7 +157,15 @@ function Harness({
     );
 }
 function mount(
-    props: { canEdit?: boolean; heavyAllowed?: boolean; deepScan?: boolean } = {},
+    props: {
+        canEdit?: boolean;
+        heavyAllowed?: boolean;
+        ultraAllowed?: boolean;
+        ultraInUse?: boolean;
+        deepScan?: boolean;
+        kodyRuntime?: boolean;
+        ultraReview?: boolean;
+    } = {},
 ) {
     const client = new QueryClient({
         defaultOptions: { queries: { retry: false } },
@@ -165,7 +174,12 @@ function mount(
         client,
         ...render(
             <QueryClientProvider client={client}>
-                <FeatureFlagsProvider featureFlags={{ deepScan: props.deepScan }}>
+                <FeatureFlagsProvider
+                    featureFlags={{
+                        deepScan: props.deepScan,
+                        kodyRuntime: props.kodyRuntime,
+                        ultraReview: props.ultraReview ?? true,
+                    }}>
                     <TooltipProvider>
                         <Harness {...props} />
                     </TooltipProvider>
@@ -279,6 +293,29 @@ it("hides the deep scan's model outside its private alpha", async () => {
     await waitFor(() => expect(latest.canEdit).toBe(true));
     expect(await screen.findByText("Custom Agents")).toBeInTheDocument();
     expect(screen.queryByText("Deep scan")).not.toBeInTheDocument();
+});
+it("sets the Runtime model in Models where Kody Runtime is released", async () => {
+    mount({ kodyRuntime: true });
+    await waitFor(() => expect(latest.canEdit).toBe(true));
+    const label = "Proof model";
+    const models = screen.getByRole("region", { name: "Models" });
+    const control = within(models).getByRole("combobox", { name: label });
+    expect(control).toHaveTextContent("Use default · Model Alpha");
+    expect(
+        screen.getAllByRole("combobox", { name: label, hidden: true }),
+    ).toHaveLength(1);
+    await choose(label, /Model Beta/);
+    fireEvent.click(screen.getByRole("button", { name: "Save models" }));
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
+    expect(put.mock.calls[0][1].routing.taskOverrides.runtime).toBe("b");
+});
+it("hides Kody Runtime's model where Kody Runtime is not released", async () => {
+    mount();
+    await waitFor(() => expect(latest.canEdit).toBe(true));
+    expect(await screen.findByText("Custom Agents")).toBeInTheDocument();
+    expect(
+        screen.queryByRole("combobox", { name: "Proof model" }),
+    ).not.toBeInTheDocument();
 });
 it("re-reads the config, preserves a new provider/model and unrelated routes, and never resubmits masks as keys", async () => {
     mount();
@@ -424,4 +461,238 @@ it("disables unsupported review picks before save", async () => {
         "true",
     );
     expect(put).not.toHaveBeenCalled();
+});
+
+describe("Ultra models", () => {
+    const openUltra = async () =>
+        fireEvent.click(
+            (await screen.findByText("Ultra models", { exact: true })).closest(
+                "summary",
+            )!,
+        );
+
+    it("keeps the selectors collapsed and shows how many models are selected", async () => {
+        mount({ ultraAllowed: true });
+        const summary = await screen.findByText("0 of 3 selected");
+        expect(summary).toBeVisible();
+        expect(summary.closest("details")).not.toHaveAttribute("open");
+        await openUltra();
+        expect(
+            screen.getByRole("combobox", { name: "Ultra Model 1" }),
+        ).toBeVisible();
+    });
+
+    it("on a plan without Ultra, shows what it adds and where the plans are, with no picker", async () => {
+        mount({ ultraAllowed: false });
+        await openUltra();
+        expect(
+            await screen.findByText(
+                "Ultra runs a full Heavy review on three of your models and merges them into one.",
+            ),
+        ).toBeVisible();
+        expect(screen.getByRole("link", { name: /See plans/ })).toBeVisible();
+        expect(
+            screen.queryByRole("combobox", { name: "Ultra Model 1" }),
+        ).not.toBeInTheDocument();
+    });
+
+    it("picks three different models in order and saves them in routing, keeping the rest", async () => {
+        mount({ ultraAllowed: true });
+        await openUltra();
+        await choose("Ultra Model 1", /Model Gamma/);
+        // A model already picked is disabled in the other boxes.
+        fireEvent.click(
+            await screen.findByRole("combobox", { name: "Ultra Model 2" }),
+        );
+        expect(
+            screen.getByRole("option", { name: /Model Gamma/ }),
+        ).toHaveAttribute("aria-disabled", "true");
+        fireEvent.click(screen.getByRole("option", { name: /Model Alpha/ }));
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "Select three different models to save Ultra.",
+        );
+        expect(
+            screen.getByRole("button", { name: "Save models" }),
+        ).toBeDisabled();
+        await choose("Ultra Model 3", /Model Beta/);
+        expect(draft().ultraModelIds).toEqual(["c", "a", "b"]);
+
+        fireEvent.click(screen.getByRole("button", { name: "Save models" }));
+        await waitFor(() => expect(put).toHaveBeenCalled());
+        const saved = put.mock.calls[0][1] as BYOKConfig;
+        expect(saved.routing?.ultraModelIds).toEqual(["c", "a", "b"]);
+        expect(saved.routing?.taskOverrides).toEqual(
+            config.routing?.taskOverrides,
+        );
+    });
+
+    it("warns when the fallback is one of the three, without blocking the save", async () => {
+        mount({ ultraAllowed: true });
+        await openUltra();
+        await choose("Ultra Model 1", /Model Alpha/);
+        await choose("Ultra Model 2", /Model Beta/);
+        await choose("Ultra Model 3", /Model Gamma/);
+        // Model Beta is the saved fallback.
+        expect(await screen.findByText(/is also an Ultra model/)).toBeVisible();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Save models" }));
+        await waitFor(() => expect(put).toHaveBeenCalled());
+        const saved = put.mock.calls[0][1] as BYOKConfig;
+        expect(saved.routing?.ultraModelIds).toEqual(["a", "b", "c"]);
+        expect(saved.routing?.fallbackModelId).toBe("b");
+    });
+
+    it("with fewer than three models of the team, says how many and keeps the boxes off", async () => {
+        config.models = config.models.slice(0, 2);
+        config.routing!.taskOverrides = {};
+        status = metadata(config);
+        mount({ ultraAllowed: true });
+        await openUltra();
+        expect(
+            await screen.findByText(
+                /Ultra needs at least three of your own models\. You have 2\./,
+            ),
+        ).toBeVisible();
+        expect(
+            screen.getByRole("combobox", { name: "Ultra Model 1" }),
+        ).toBeDisabled();
+    });
+
+    it("a routing save from this screen keeps a saved trio", async () => {
+        config.routing!.ultraModelIds = ["a", "b", "c"];
+        status = metadata(config);
+        mount({ ultraAllowed: true });
+        await choose("Default model", /Model Gamma/);
+        fireEvent.click(screen.getByRole("button", { name: "Save models" }));
+        await waitFor(() => expect(put).toHaveBeenCalled());
+        const saved = put.mock.calls[0][1] as BYOKConfig;
+        expect(saved.routing?.ultraModelIds).toEqual(["a", "b", "c"]);
+    });
+
+    describe("a trio model that can no longer run", () => {
+        beforeEach(() => {
+            config.routing!.ultraModelIds = ["a", "b", "c"];
+            status = metadata(config);
+            status.models[2].resolvable = false;
+        });
+
+        it("is named in the row, and the other models still save", async () => {
+            mount({ ultraAllowed: true, ultraInUse: true });
+            await openUltra();
+            expect(
+                await screen.findByText(/Model Gamma can no longer run/),
+            ).toBeVisible();
+            await choose("Default model", /Model Beta/);
+            expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+            fireEvent.click(
+                screen.getByRole("button", { name: "Save models" }),
+            );
+            await waitFor(() => expect(put).toHaveBeenCalled());
+            const saved = put.mock.calls[0][1] as BYOKConfig;
+            expect(saved.routing?.defaultModelId).toBe("b");
+            expect(saved.routing?.ultraModelIds).toEqual(["a", "b", "c"]);
+        });
+
+        it("saves the trio reordered around it", async () => {
+            // A fourth model keeps three that run, so empty slots stay open.
+            config.models.push({
+                id: "d",
+                credentialId: "credential-a",
+                model: "model-delta",
+            });
+            status = metadata(config);
+            status.models[2].resolvable = false;
+            mount({ ultraAllowed: true });
+            await openUltra();
+            await choose("Ultra Model 1", /^None$/);
+            await choose("Ultra Model 2", /^None$/);
+            await choose("Ultra Model 1", /Model Beta/);
+            await choose("Ultra Model 2", /Model Alpha/);
+            expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+            fireEvent.click(
+                screen.getByRole("button", { name: "Save models" }),
+            );
+            await waitFor(() => expect(put).toHaveBeenCalled());
+            const saved = put.mock.calls[0][1] as BYOKConfig;
+            expect(saved.routing?.ultraModelIds).toEqual(["b", "a", "c"]);
+        });
+
+        it("blocks a trio edited around it, saying why", async () => {
+            mount({ ultraAllowed: true });
+            await openUltra();
+            await choose("Ultra Model 1", /^None$/);
+            expect(screen.getByRole("alert")).toHaveTextContent(
+                "A model picked for Ultra can no longer run.",
+            );
+            expect(
+                screen.getByRole("button", { name: "Save models" }),
+            ).toBeDisabled();
+        });
+    });
+
+    describe("while a review mode here is Ultra", () => {
+        const clearTrio = async () => {
+            for (const n of [1, 2, 3]) {
+                await choose(`Ultra Model ${n}`, /^None$/);
+            }
+        };
+
+        it("clearing the trio is blocked", async () => {
+            config.routing!.ultraModelIds = ["a", "b", "c"];
+            status = metadata(config);
+            mount({ ultraAllowed: true, ultraInUse: true });
+            await openUltra();
+            await clearTrio();
+            expect(screen.getByRole("alert")).toHaveTextContent(
+                "Ultra is a review mode here. Keep three models, or change the mode first.",
+            );
+            expect(
+                screen.getByRole("button", { name: "Save models" }),
+            ).toBeDisabled();
+        });
+
+        it("with no mode on Ultra, clearing it saves", async () => {
+            config.routing!.ultraModelIds = ["a", "b", "c"];
+            status = metadata(config);
+            mount({ ultraAllowed: true });
+            await openUltra();
+            await clearTrio();
+            expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+            fireEvent.click(
+                screen.getByRole("button", { name: "Save models" }),
+            );
+            await waitFor(() => expect(put).toHaveBeenCalled());
+            // The stored routing no longer holds a trio.
+            const saved = put.mock.calls[0][1] as BYOKConfig;
+            expect(saved.routing?.ultraModelIds).toBeUndefined();
+        });
+    });
+
+    it("two ids for one model through another provider count once, as the API counts them", async () => {
+        config.models.push({
+            id: "d",
+            credentialId: "credential-b",
+            model: "openai/model-alpha",
+        });
+        status = metadata(config);
+        mount({ ultraAllowed: true });
+        await openUltra();
+        const pickId = async (n: number, id: string) => {
+            fireEvent.click(
+                await screen.findByRole("combobox", {
+                    name: `Ultra Model ${n}`,
+                }),
+            );
+            fireEvent.click(
+                document.querySelector(`[role=option][data-value="${id}"]`)!,
+            );
+        };
+        await pickId(1, "a");
+        await pickId(2, "b");
+        await pickId(3, "d");
+        expect(draft().ultraModelIds).toEqual(["a", "b", "d"]);
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "Select three different models to save Ultra.",
+        );
+    });
 });

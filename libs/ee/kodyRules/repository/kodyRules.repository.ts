@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model, PipelineStage } from 'mongoose';
+import { Model, PipelineStage, QueryFilter } from 'mongoose';
 
 import {
     mapSimpleModelsToEntities,
@@ -10,11 +10,15 @@ import { IKodyRulesRepository } from '@libs/kodyRules/domain/contracts/kodyRules
 import { KodyRulesEntity } from '@libs/kodyRules/domain/entities/kodyRules.entity';
 import {
     IKodyRule,
+    KodyRuleActivity,
+    KodyRuleCompileInput,
     IKodyRules,
     KodyRulesStatus,
     IKodyRuleIndexEntry,
+    RULE_ACTIVITY_STAMP_INTERVAL_MS,
 } from '@libs/kodyRules/domain/interfaces/kodyRules.interface';
 import { KodyRulesModel } from '@libs/kodyRules/infrastructure/adapters/repositories/schemas/kodyRules.model';
+import { MONGO_QUERY_MAX_TIME_MS } from '@libs/core/infrastructure/database/mongo/query-timeout';
 import { KodyRulesValidationService } from '../service/kody-rules-validation.service';
 
 /**
@@ -36,6 +40,39 @@ function ruleFieldSet(
         }
     }
     return Object.keys(setFields).length > 0 ? setFields : null;
+}
+
+// Match the same embedded rule and inputs in the write itself. Comparing
+// individual example fields ignores BSON key order while preserving array order.
+function compilerWriteFilter(
+    ruleId: string,
+    input: KodyRuleCompileInput,
+    patch: Partial<IKodyRule>,
+): Record<string, unknown> {
+    const match: Record<string, unknown> = {
+        uuid: { $eq: ruleId },
+        title: { $eq: input.title ?? null },
+        rule: { $eq: input.rule ?? null },
+    };
+    const examples = input.examples ?? [];
+    if (examples.length) {
+        match.examples = { $size: examples.length };
+        examples.forEach((example, index) => {
+            match[`examples.${index}.snippet`] = {
+                $eq: example?.snippet ?? null,
+            };
+            match[`examples.${index}.isCorrect`] = {
+                $eq: example?.isCorrect ?? null,
+            };
+        });
+    } else {
+        match['examples.0'] = { $exists: false };
+    }
+    if (patch.contextNeed !== undefined)
+        match['contextNeed.source'] = { $ne: 'author' };
+    if (patch.fileScope !== undefined)
+        match['fileScope.source'] = { $ne: 'author' };
+    return { rules: { $elemMatch: match } };
 }
 
 @Injectable()
@@ -80,14 +117,21 @@ export class KodyRulesRepository implements IKodyRulesRepository {
             { $replaceRoot: { newRoot: '$rules' } },
         ];
 
-        const result = await this.kodyRulesModel.aggregate(pipeline).exec();
+        const result = await this.kodyRulesModel
+            .aggregate(pipeline)
+            .option({ maxTimeMS: MONGO_QUERY_MAX_TIME_MS })
+            .exec();
         return result.length > 0 ? result[0] : null;
     }
 
     async findOne(
         filter?: Partial<IKodyRules>,
     ): Promise<KodyRulesEntity | null> {
-        const doc = await this.kodyRulesModel.findOne(filter).exec();
+        // The domain filter names the stored fields; mongoose 9 types filters
+        // by the model, whose embedded rules are complete documents.
+        const doc = await this.kodyRulesModel
+            .findOne(filter as QueryFilter<KodyRulesModel>)
+            .exec();
         return doc ? mapSimpleModelToEntity(doc, KodyRulesEntity) : null;
     }
 
@@ -168,7 +212,10 @@ export class KodyRulesRepository implements IKodyRulesRepository {
             });
         }
 
-        const docs = await this.kodyRulesModel.aggregate(pipeline).exec();
+        const docs = await this.kodyRulesModel
+            .aggregate(pipeline)
+            .option({ maxTimeMS: MONGO_QUERY_MAX_TIME_MS })
+            .exec();
 
         return mapSimpleModelsToEntities(docs, KodyRulesEntity);
     }
@@ -176,10 +223,119 @@ export class KodyRulesRepository implements IKodyRulesRepository {
     async findByOrganizationId(
         organizationId: string,
     ): Promise<KodyRulesEntity | null> {
+        // lean: the mapper reads plain data, and hydrating a document of
+        // hundreds of KB (every rule, examples, compiled detectors) into a
+        // Mongoose document on every review cost CPU for nothing.
         const doc = await this.kodyRulesModel
             .findOne({ organizationId })
+            .lean()
             .exec();
         return doc ? mapSimpleModelToEntity(doc, KodyRulesEntity) : null;
+    }
+
+    async findLiveRulesByOrganizationId(
+        organizationId: string,
+    ): Promise<KodyRulesEntity | null> {
+        const [doc] = await this.kodyRulesModel
+            .aggregate([
+                { $match: { organizationId } },
+                // findOne's document, should an organization have two.
+                { $limit: 1 },
+                {
+                    $project: {
+                        organizationId: 1,
+                        createdAt: 1,
+                        updatedAt: 1,
+                        rules: {
+                            $filter: {
+                                input: '$rules',
+                                as: 'rule',
+                                cond: {
+                                    $ne: [
+                                        '$$rule.status',
+                                        KodyRulesStatus.DELETED,
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                },
+            ])
+            .option({ maxTimeMS: MONGO_QUERY_MAX_TIME_MS })
+            .exec();
+        return doc ? mapSimpleModelToEntity(doc, KodyRulesEntity) : null;
+    }
+
+    async updateRulesFields(
+        organizationId: string,
+        uuid: string,
+        changes: Array<{ ruleId: string; patch: Partial<IKodyRule> }>,
+    ): Promise<string[]> {
+        const ops = changes
+            .map(({ ruleId, patch }) => ({
+                ruleId,
+                setFields: ruleFieldSet(patch),
+            }))
+            .filter(({ setFields }) => setFields);
+        if (!ops.length) return [];
+
+        // One bulkWrite instead of a findAndModify per rule fired in
+        // parallel: the writes all land on the same document, where parallel
+        // ones only conflicted and retried, and each one sent the whole
+        // document back.
+        try {
+            const result = await this.kodyRulesModel.bulkWrite(
+                ops.map(({ ruleId, setFields }) => ({
+                    updateOne: {
+                        // `$eq`: an id that arrives as an object must not
+                        // become an operator, as in the other rule writes.
+                        // Scoped to the organization in the query itself.
+                        filter: {
+                            '_id': { $eq: uuid },
+                            'organizationId': { $eq: organizationId },
+                            'rules.uuid': { $eq: ruleId },
+                        },
+                        update: { $set: setFields },
+                    },
+                })),
+                { ordered: false },
+            );
+            // Only a readable count proves every rule was written; without one
+            // the rules are checked below.
+            if (
+                typeof result?.matchedCount === 'number' &&
+                result.matchedCount >= ops.length
+            ) {
+                return [];
+            }
+            // A rule removed between the read and this write matched
+            // nothing: report it as not written instead of counting it.
+            const stored = (await this.kodyRulesModel
+                .findOne(
+                    {
+                        _id: { $eq: uuid },
+                        organizationId: { $eq: organizationId },
+                    },
+                    { 'rules.uuid': 1 },
+                )
+                .lean()
+                .exec()) as { rules?: Array<{ uuid?: string }> } | null;
+            const present = new Set(
+                (stored?.rules ?? []).map((rule) => rule.uuid),
+            );
+            return ops
+                .filter((op) => !present.has(op.ruleId))
+                .map((op) => op.ruleId);
+        } catch (error) {
+            const failed = new Set<number>(
+                (
+                    (error as { writeErrors?: Array<{ index: number }> })
+                        ?.writeErrors ?? []
+                ).map((e) => e.index),
+            );
+            if (!failed.size) throw error;
+            return ops.filter((_, i) => failed.has(i)).map((op) => op.ruleId);
+        }
     }
 
     async findRulesIndex(
@@ -201,12 +357,19 @@ export class KodyRulesRepository implements IKodyRulesRepository {
                     directoryId: '$rules.directoryId',
                     type: '$rules.type',
                     status: '$rules.status',
+                    centralizedConfig: {
+                        connectionScoped:
+                            '$rules.centralizedConfig.connectionScoped',
+                        sourceConnectionId:
+                            '$rules.centralizedConfig.sourceConnectionId',
+                    },
                 },
             },
         ];
 
         return this.kodyRulesModel
             .aggregate<IKodyRuleIndexEntry>(pipeline)
+            .option({ maxTimeMS: MONGO_QUERY_MAX_TIME_MS })
             .exec();
     }
 
@@ -241,6 +404,7 @@ export class KodyRulesRepository implements IKodyRulesRepository {
         }
         const [result] = await this.kodyRulesModel
             .aggregate<{ total: number }>(pipeline)
+            .option({ maxTimeMS: MONGO_QUERY_MAX_TIME_MS })
             .exec();
         return result?.total ?? 0;
     }
@@ -289,6 +453,7 @@ export class KodyRulesRepository implements IKodyRulesRepository {
                 directoryId: string | null;
                 count: number;
             }>(pipeline)
+            .option({ maxTimeMS: MONGO_QUERY_MAX_TIME_MS })
             .exec();
     }
     //#endregion
@@ -302,7 +467,7 @@ export class KodyRulesRepository implements IKodyRulesRepository {
             .findOneAndUpdate(
                 { _id: uuid },
                 { $set: updateData },
-                { new: true },
+                { returnDocument: 'after' },
             )
             .exec();
         return updated
@@ -318,7 +483,7 @@ export class KodyRulesRepository implements IKodyRulesRepository {
             .findOneAndUpdate(
                 { _id: uuid },
                 { $push: { rules: newRule } },
-                { new: true },
+                { returnDocument: 'after' },
             )
             .exec();
 
@@ -331,12 +496,26 @@ export class KodyRulesRepository implements IKodyRulesRepository {
         updateData: Partial<IKodyRule>,
     ): Promise<KodyRulesEntity | null> {
         const setFields = ruleFieldSet(updateData);
+        // Every caller reads back only the rule it wrote
+        // (`entity.rules.find(r => r.uuid === ruleId)`), so the document
+        // returned carries that rule alone instead of every rule of the
+        // organization.
+        const projection = {
+            organizationId: 1,
+            // `$eq`: a ruleId that arrives as an object (`{ $ne: null }`)
+            // must not turn into an operator that matches any rule.
+            rules: { $elemMatch: { uuid: { $eq: ruleId } } },
+        };
 
         // Nothing concrete to set (all-undefined patch) — avoid an empty $set,
         // which Mongo rejects. Return the current doc unchanged.
         if (!setFields) {
             const current = await this.kodyRulesModel
-                .findOne({ '_id': uuid, 'rules.uuid': ruleId })
+                .findOne(
+                    { '_id': uuid, 'rules.uuid': { $eq: ruleId } },
+                    projection,
+                )
+                .lean()
                 .exec();
             return current
                 ? mapSimpleModelToEntity(current, KodyRulesEntity)
@@ -345,10 +524,11 @@ export class KodyRulesRepository implements IKodyRulesRepository {
 
         const updated = await this.kodyRulesModel
             .findOneAndUpdate(
-                { '_id': uuid, 'rules.uuid': ruleId },
+                { '_id': uuid, 'rules.uuid': { $eq: ruleId } },
                 { $set: setFields },
-                { new: true },
+                { returnDocument: 'after', projection },
             )
+            .lean()
             .exec();
         return updated
             ? mapSimpleModelToEntity(updated, KodyRulesEntity)
@@ -371,10 +551,16 @@ export class KodyRulesRepository implements IKodyRulesRepository {
         organizationId: string,
         ruleId: string,
         updateData: Partial<IKodyRule>,
+        expectedInput?: KodyRuleCompileInput,
     ): Promise<Partial<IKodyRule> | null> {
         const setFields = ruleFieldSet(updateData);
-        const filter = { organizationId, 'rules.uuid': ruleId };
-        const projection = { rules: { $elemMatch: { uuid: ruleId } } };
+        const filter = {
+            organizationId: { $eq: organizationId },
+            ...(expectedInput
+                ? compilerWriteFilter(ruleId, expectedInput, updateData)
+                : { 'rules.uuid': { $eq: ruleId } }),
+        };
+        const projection = { rules: { $elemMatch: { uuid: { $eq: ruleId } } } };
 
         // All-undefined patch: Mongo rejects an empty $set, so read instead.
         const doc = !setFields
@@ -386,7 +572,7 @@ export class KodyRulesRepository implements IKodyRulesRepository {
                   .findOneAndUpdate(
                       filter,
                       { $set: setFields },
-                      { new: true, projection },
+                      { returnDocument: 'after', projection },
                   )
                   .lean()
                   .exec();
@@ -420,26 +606,32 @@ export class KodyRulesRepository implements IKodyRulesRepository {
 
     async deleteRule(uuid: string, ruleId: string): Promise<boolean> {
         const deleted = await this.kodyRulesModel
-            .updateOne({ _id: uuid }, { $pull: { rules: { uuid: ruleId } } })
+            .updateOne(
+                { _id: { $eq: uuid } },
+                // `$eq`: an object ruleId would otherwise pull every rule.
+                { $pull: { rules: { uuid: { $eq: ruleId } } } },
+            )
             .exec();
 
         return deleted.acknowledged;
     }
 
+    // updateOne: the caller only needs to know the rule was found. A
+    // findAndModify with `new: true` sent the whole rules document back.
     async deleteRuleLogically(
-        uuid: string,
+        organizationId: string,
         ruleId: string,
-    ): Promise<KodyRulesEntity | null> {
-        const updated = await this.kodyRulesModel
-            .findOneAndUpdate(
-                { '_id': uuid, 'rules.uuid': ruleId },
+    ): Promise<boolean> {
+        const result = await this.kodyRulesModel
+            .updateOne(
+                {
+                    'organizationId': { $eq: organizationId },
+                    'rules.uuid': { $eq: ruleId },
+                },
                 { $set: { 'rules.$.status': KodyRulesStatus.DELETED } },
-                { new: true },
             )
             .exec();
-        return updated
-            ? mapSimpleModelToEntity(updated, KodyRulesEntity)
-            : null;
+        return result.matchedCount > 0;
     }
 
     async markAutoPausesDigested(
@@ -477,6 +669,40 @@ export class KodyRulesRepository implements IKodyRulesRepository {
         return result.modifiedCount > 0;
     }
 
+    async recordRuleActivity(
+        organizationId: string,
+        activity: KodyRuleActivity,
+        at: Date,
+    ): Promise<void> {
+        if (!activity.evaluated.length) return;
+        const since = new Date(at.getTime() - RULE_ACTIVITY_STAMP_INTERVAL_MS);
+        const $set: Record<string, Date> = {
+            'rules.$[evaluated].lastEvaluatedAt': at,
+            'rules.$[tracked].activityTrackedSince': at,
+        };
+        const arrayFilters: Record<string, unknown>[] = [
+            {
+                'evaluated.uuid': { $in: activity.evaluated },
+                'evaluated.lastEvaluatedAt': { $not: { $gte: since } },
+            },
+            {
+                'tracked.uuid': { $in: activity.evaluated },
+                'tracked.activityTrackedSince': null,
+            },
+        ];
+        // Mongo rejects an array filter the update does not use.
+        if (activity.fired.length) {
+            $set['rules.$[fired].lastFiredAt'] = at;
+            arrayFilters.push({
+                'fired.uuid': { $in: activity.fired },
+                'fired.lastFiredAt': { $not: { $gte: since } },
+            });
+        }
+        await this.kodyRulesModel
+            .updateOne({ organizationId }, { $set }, { arrayFilters })
+            .exec();
+    }
+
     async updateRulesStatusByFilter(
         organizationId: string,
         repositoryId: string,
@@ -502,7 +728,7 @@ export class KodyRulesRepository implements IKodyRulesRepository {
                     },
                 },
                 {
-                    new: true,
+                    returnDocument: 'after',
                     arrayFilters: [
                         {
                             'elem.repositoryId': repositoryId,

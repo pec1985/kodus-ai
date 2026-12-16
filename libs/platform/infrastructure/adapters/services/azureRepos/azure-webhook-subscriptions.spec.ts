@@ -172,11 +172,14 @@ describe('AzureReposService webhook subscriptions (issue #1956)', () => {
         });
     });
 
-    function withSelection(repos: Repo[]) {
+    function withSelection(repos: Repo[], teamSelection: Repo[] = repos) {
         jest.spyOn(
             service as any,
             'findOneByOrganizationAndTeamDataAndConfigKey',
         ).mockResolvedValue(repos);
+        jest.spyOn(service as any, 'teamAzureSelection').mockResolvedValue(
+            teamSelection,
+        );
     }
 
     // ── the bug: listings must not scale with repositories × events ───────
@@ -576,6 +579,34 @@ describe('AzureReposService webhook subscriptions (issue #1956)', () => {
             expect(
                 deletedIds.every((id: string) => id.includes(REPO_B.id)),
             ).toBe(true);
+        });
+
+        it('keeps the subscriptions of a repository another Azure connection of the team selects', async () => {
+            withSelection([REPO_A], [REPO_A, REPO_B]);
+            helper.listSubscriptions.mockResolvedValue(
+                allSubscriptionsFor([REPO_A, REPO_B]),
+            );
+
+            await service.createWebhook(orgTeam);
+
+            expect(helper.deleteWebhookById).not.toHaveBeenCalled();
+        });
+
+        it("prunes nothing, and still subscribes, when the team's other selections cannot be read", async () => {
+            withSelection([REPO_A]);
+            jest.spyOn(service as any, 'teamAzureSelection').mockResolvedValue(
+                null,
+            );
+            helper.listSubscriptions.mockResolvedValue(
+                allSubscriptionsFor([REPO_B]),
+            );
+
+            await service.createWebhook(orgTeam);
+
+            expect(helper.deleteWebhookById).not.toHaveBeenCalled();
+            expect(helper.createSubscriptionForProject).toHaveBeenCalledTimes(
+                3,
+            );
         });
 
         it('converges without a second listing', async () => {
@@ -1276,6 +1307,45 @@ describe('AzureReposService webhook subscriptions (issue #1956)', () => {
 
             expect(helper.listSubscriptions).not.toHaveBeenCalled();
             expect(helper.deleteWebhookById).not.toHaveBeenCalled();
+        });
+    });
+
+    // ── the self-hosted doctor reads the same token check (#1987) ─────────
+    describe('diagnoseRepositoryAccess hook state', () => {
+        function diagnose(subscriptions: AzureRepoSubscription[]) {
+            jest.spyOn(service as any, 'getRepoById').mockResolvedValue(REPO_A);
+            (helper as any).getCommits = jest.fn().mockResolvedValue([]);
+            (service as any).azureReposRequestHelper.getCommits = (
+                helper as any
+            ).getCommits;
+            helper.listSubscriptionsByProject.mockResolvedValue(subscriptions);
+            return service.diagnoseRepositoryAccess({
+                organizationAndTeamData: orgTeam,
+                repository: { id: REPO_A.id, name: REPO_A.name },
+            });
+        }
+
+        it('present when a subscription for the repository carries a token this install accepts', async () => {
+            const result = await diagnose(allSubscriptionsFor([REPO_A]));
+            expect(result.hook).toBe('present');
+        });
+
+        it('stale when every subscription for the repository carries a token this install rejects', async () => {
+            const result = await diagnose(
+                EVENT_TYPES.map((eventType) =>
+                    subscriptionFor(REPO_A, eventType, {
+                        consumerInputs: {
+                            url: `${WEBHOOK_URL}?token=not-a-valid-token`,
+                        } as any,
+                    }),
+                ),
+            );
+            expect(result.hook).toBe('stale');
+        });
+
+        it('missing when no subscription points at this install for the repository', async () => {
+            const result = await diagnose(allSubscriptionsFor([REPO_B]));
+            expect(result.hook).toBe('missing');
         });
     });
 });

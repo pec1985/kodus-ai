@@ -29,7 +29,12 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
     beforeEach(() => {
         exec = jest.fn().mockResolvedValue(null);
         findOneAndUpdate = jest.fn().mockReturnValue({ exec });
-        aggregate = jest.fn().mockReturnValue({ exec });
+        aggregate = jest.fn().mockReturnValue({
+            exec,
+            option() {
+                return this;
+            },
+        });
 
         model = {
             findOneAndUpdate,
@@ -56,7 +61,10 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
                 repo.recordKodyChangeRequest('org-A', 'repo-alpha', 7, {
                     requestedAt: T1,
                     commentIds: ['101', '102'],
-                    summaryCommentId: 'd-1',
+                    suggestionIds: ['s-1', 's-2'],
+                    findingComments: [
+                        { suggestionId: 's-1', commentId: '101' },
+                    ],
                 }),
             ).resolves.toBe(true);
 
@@ -64,24 +72,60 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
                 $set: { 'kodyChangeRequest.requestedAt': T1 },
                 $addToSet: {
                     'kodyChangeRequest.commentIds': { $each: ['101', '102'] },
-                    'kodyChangeRequest.summaryCommentIds': 'd-1',
+                    'kodyChangeRequest.suggestionIds': {
+                        $each: ['s-1', 's-2'],
+                    },
+                    'kodyChangeRequest.findingComments': {
+                        $each: [{ suggestionId: 's-1', commentId: '101' }],
+                    },
                 },
             });
         });
 
-        it('adds no summary when the host left none, and says when no PR matched', async () => {
+        it('says when no PR matched', async () => {
             model.updateOne = jest.fn().mockResolvedValue({ matchedCount: 0 });
 
             await expect(
                 repo.recordKodyChangeRequest('org-A', 'repo-alpha', 7, {
                     requestedAt: T1,
                     commentIds: ['101'],
+                    suggestionIds: ['s-1'],
+                    findingComments: [],
                 }),
             ).resolves.toBe(false);
+        });
 
-            expect(model.updateOne.mock.calls[0][1].$addToSet).toEqual({
-                'kodyChangeRequest.commentIds': { $each: ['101'] },
-            });
+        it('adds a summary only to the request made at that time', async () => {
+            model.updateOne = jest
+                .fn()
+                .mockResolvedValueOnce({ matchedCount: 1 })
+                .mockResolvedValueOnce({ matchedCount: 0 });
+
+            await expect(
+                repo.addKodyChangeRequestSummary(
+                    'org-A',
+                    'repo-alpha',
+                    7,
+                    T1,
+                    'd-1',
+                ),
+            ).resolves.toBe(true);
+            await expect(
+                repo.addKodyChangeRequestSummary(
+                    'org-A',
+                    'repo-alpha',
+                    7,
+                    T1,
+                    'd-1',
+                ),
+            ).resolves.toBe(false);
+
+            expect(model.updateOne).toHaveBeenCalledWith(
+                { ...target, 'kodyChangeRequest.requestedAt': T1 },
+                {
+                    $addToSet: { 'kodyChangeRequest.summaryCommentIds': 'd-1' },
+                },
+            );
         });
 
         it('forgets only the request it was handed, by unsetting the field', async () => {
@@ -240,7 +284,7 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
                 $push: { prLevelSuggestions: { $each: [{ id: 'new' }] } },
                 $set: { updatedAt: expect.any(String) },
             });
-            expect(options).toEqual({ new: true });
+            expect(options).toEqual({ returnDocument: 'after' });
         });
     });
 
@@ -330,7 +374,7 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
             return { find: model.find as jest.Mock, maxTimeMS };
         };
 
-        it('queries with bounded $in on both keys instead of an $or per pair', async () => {
+        it('reads each repository for its own numbers, not the numbers x repositories cross product', async () => {
             const { find, maxTimeMS } = mockFind([]);
 
             await repo.findManyByNumbersAndRepositoryIds(
@@ -342,14 +386,19 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
                 'org-A',
             );
 
-            const [filter, projection] = find.mock.calls[0];
-            expect(filter).toEqual({
-                'organizationId': 'org-A',
-                'number': { $in: [1, 2] },
-                'repository.id': { $in: ['r1', 'r2'] },
-            });
-            expect(filter.$or).toBeUndefined();
-            expect(projection).toEqual({
+            expect(find.mock.calls.map(([filter]) => filter)).toEqual([
+                {
+                    'organizationId': 'org-A',
+                    'number': { $in: [1, 2] },
+                    'repository.id': 'r1',
+                },
+                {
+                    'organizationId': 'org-A',
+                    'number': { $in: [1] },
+                    'repository.id': 'r2',
+                },
+            ]);
+            expect(find.mock.calls[0][1]).toEqual({
                 files: 0,
                 commits: 0,
                 prLevelSuggestions: 0,
@@ -357,12 +406,20 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
             expect(maxTimeMS).toHaveBeenCalledWith(50_000);
         });
 
-        it('returns only the exact requested pairs, not the $in cross-product', async () => {
-            mockFind([
-                { number: 1, repository: { id: 'r1' } },
-                { number: 2, repository: { id: 'r1' } },
-                { number: 2, repository: { id: 'r2' } }, // cross-product, not requested
-            ]);
+        it('returns what every repository read found', async () => {
+            const { find } = mockFind([]);
+            const exec = jest
+                .fn()
+                .mockResolvedValueOnce([
+                    { number: 1, repository: { id: 'r1' } },
+                    { number: 2, repository: { id: 'r1' } },
+                ])
+                .mockResolvedValueOnce([
+                    { number: 1, repository: { id: 'r2' } },
+                ]);
+            find.mockReturnValue({
+                lean: () => ({ maxTimeMS: () => ({ exec }) }),
+            });
 
             const result = await repo.findManyByNumbersAndRepositoryIds(
                 [
@@ -375,7 +432,74 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
 
             expect(
                 result.map((pr: any) => `${pr.repository.id}:${pr.number}`),
-            ).toEqual(['r1:1', 'r1:2']);
+            ).toEqual(['r1:1', 'r1:2', 'r2:1']);
+        });
+
+        it('runs the per-repository reads at most five at a time, not one after another', async () => {
+            const { find } = mockFind([]);
+            const pending: Array<() => void> = [];
+            const exec = jest.fn(
+                () =>
+                    new Promise<any[]>((resolve) =>
+                        pending.push(() => resolve([])),
+                    ),
+            );
+            find.mockReturnValue({
+                lean: () => ({ maxTimeMS: () => ({ exec }) }),
+            });
+            const flush = () => new Promise((r) => setImmediate(r));
+
+            const call = repo.findManyByNumbersAndRepositoryIds(
+                Array.from({ length: 7 }, (_, i) => ({
+                    number: 1,
+                    repositoryId: `r${i}`,
+                })),
+                'org-A',
+            );
+            await flush();
+            expect(exec).toHaveBeenCalledTimes(5);
+
+            while (pending.length) {
+                pending.shift()!();
+                await flush();
+            }
+            await call;
+            expect(exec).toHaveBeenCalledTimes(7);
+        });
+
+        it('starts no further read once one has failed', async () => {
+            const { find } = mockFind([]);
+            const pending: Array<(error?: Error) => void> = [];
+            const exec = jest.fn(
+                () =>
+                    new Promise<any[]>((resolve, reject) =>
+                        pending.push((error) =>
+                            error ? reject(error) : resolve([]),
+                        ),
+                    ),
+            );
+            find.mockReturnValue({
+                lean: () => ({ maxTimeMS: () => ({ exec }) }),
+            });
+            const flush = () => new Promise((r) => setImmediate(r));
+
+            const call = repo.findManyByNumbersAndRepositoryIds(
+                Array.from({ length: 12 }, (_, i) => ({
+                    number: 1,
+                    repositoryId: `r${i}`,
+                })),
+                'org-A',
+            );
+            await flush();
+            pending.shift()!(new Error('primary stepped down'));
+            await expect(call).rejects.toThrow('primary stepped down');
+            while (pending.length) {
+                pending.shift()!();
+                await flush();
+            }
+
+            // Five were in flight; none of the seven queued ones ran.
+            expect(exec).toHaveBeenCalledTimes(5);
         });
 
         it('skips the query for an empty criteria list', async () => {
@@ -415,7 +539,80 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
     });
 
     describe('findPullRequestsWithDeliveredSuggestions', () => {
-        it('projects the read fields before unwinding files/suggestions', async () => {
+        const STAGES_AFTER_MATCH = [
+            // The read fields only, before unwinding files and suggestions.
+            {
+                $project: {
+                    'number': 1,
+                    'organizationId': 1,
+                    'status': 1,
+                    'provider': 1,
+                    'url': 1,
+                    'repository.id': 1,
+                    'repository.name': 1,
+                    'files.suggestions.id': 1,
+                    'files.suggestions.deliveryStatus': 1,
+                    'files.suggestions.comment': 1,
+                    'files.suggestions.implementationStatus': 1,
+                    'approvalReasonDeliveryFailure': 1,
+                },
+            },
+            { $unwind: '$files' },
+            { $unwind: '$files.suggestions' },
+            {
+                $match: {
+                    'files.suggestions.deliveryStatus': {
+                        $in: [true, 'sent', 'implemented'],
+                    },
+                    'files.suggestions.comment.id': {
+                        $exists: true,
+                        $ne: null,
+                    },
+                },
+            },
+            {
+                $group: {
+                    _id: '$_id',
+                    number: { $first: '$number' },
+                    organizationId: { $first: '$organizationId' },
+                    status: { $first: '$status' },
+                    repositoryId: { $first: '$repository.id' },
+                    repositoryName: { $first: '$repository.name' },
+                    provider: { $first: '$provider' },
+                    url: { $first: '$url' },
+                    approvalReasonDeliveryFailure: {
+                        $first: '$approvalReasonDeliveryFailure',
+                    },
+                    suggestions: {
+                        $push: {
+                            id: '$files.suggestions.id',
+                            deliveryStatus: '$files.suggestions.deliveryStatus',
+                            comment: '$files.suggestions.comment',
+                            implementationStatus:
+                                '$files.suggestions.implementationStatus',
+                        },
+                    },
+                },
+            },
+            {
+                $project: {
+                    _id: 1,
+                    number: 1,
+                    organizationId: 1,
+                    status: 1,
+                    repository: {
+                        id: '$repositoryId',
+                        name: '$repositoryName',
+                    },
+                    provider: 1,
+                    url: 1,
+                    suggestions: 1,
+                    approvalReasonDeliveryFailure: 1,
+                },
+            },
+        ];
+
+        it('reads by PR numbers with the whole pipeline, bounded in time', async () => {
             const option = jest.fn().mockReturnValue({ exec });
             aggregate.mockReturnValue({ option });
             exec.mockResolvedValue([]);
@@ -426,39 +623,70 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
                 'open',
             );
 
-            const pipeline = aggregate.mock.calls[0][0];
-            expect(Object.keys(pipeline[0])).toEqual(['$match']);
-            expect(pipeline[1].$project).toEqual({
-                'number': 1,
-                'organizationId': 1,
-                'status': 1,
-                'provider': 1,
-                'url': 1,
-                'repository.id': 1,
-                'repository.name': 1,
-                'files.suggestions.id': 1,
-                'files.suggestions.deliveryStatus': 1,
-                'files.suggestions.comment': 1,
-                'approvalReasonDeliveryFailure': 1,
-            });
-            expect(
-                pipeline.find((step) => step.$group).$group
-                    .approvalReasonDeliveryFailure,
-            ).toEqual({ $first: '$approvalReasonDeliveryFailure' });
-            expect(pipeline.at(-1).$project.approvalReasonDeliveryFailure).toBe(
-                1,
-            );
-            expect(pipeline.find((step) => step.$group).$group.url).toEqual({
-                $first: '$url',
-            });
-            expect(pipeline.at(-1).$project.url).toBe(1);
-            expect(pipeline[2]).toEqual({ $unwind: '$files' });
+            expect(aggregate).toHaveBeenCalledTimes(1);
+            expect(aggregate.mock.calls[0][0]).toEqual([
+                {
+                    $match: {
+                        organizationId: 'org-A',
+                        number: { $in: [1, 2] },
+                        status: 'open',
+                    },
+                },
+                ...STAGES_AFTER_MATCH,
+            ]);
+            expect(option).toHaveBeenCalledTimes(1);
             expect(option).toHaveBeenCalledWith({ maxTimeMS: 50_000 });
+        });
+
+        it('reads each repository for its own numbers, in every requested state', async () => {
+            const option = jest.fn().mockReturnValue({ exec });
+            aggregate.mockReturnValue({ option });
+            exec.mockResolvedValue([]);
+
+            await repo.findPullRequestsWithDeliveredSuggestions(
+                'org-A',
+                [1, 2],
+                ['open', 'closed'],
+                [
+                    { repositoryId: 'repo-a', number: 1 },
+                    { repositoryId: 'repo-a', number: 2 },
+                    { repositoryId: 'repo-b', number: 1 },
+                ],
+            );
+
+            expect(aggregate.mock.calls.map(([pipeline]) => pipeline)).toEqual([
+                [
+                    {
+                        $match: {
+                            'organizationId': 'org-A',
+                            'number': { $in: [1, 2] },
+                            'repository.id': 'repo-a',
+                            'status': { $in: ['open', 'closed'] },
+                        },
+                    },
+                    ...STAGES_AFTER_MATCH,
+                ],
+                [
+                    {
+                        $match: {
+                            'organizationId': 'org-A',
+                            'number': { $in: [1] },
+                            'repository.id': 'repo-b',
+                            'status': { $in: ['open', 'closed'] },
+                        },
+                    },
+                    ...STAGES_AFTER_MATCH,
+                ],
+            ]);
+            expect(option.mock.calls).toEqual([
+                [{ maxTimeMS: 50_000 }],
+                [{ maxTimeMS: 50_000 }],
+            ]);
         });
     });
 
     describe('findPullRequestsWithoutDeliveredSuggestionsForApproval', () => {
-        it('queries exact repository/PR pairs in bounded pages without loading file arrays', async () => {
+        it('reads each repository for at most 100 of its numbers, without loading file arrays', async () => {
             const failure = {
                 decision: 'approve',
                 reason: 'Approved by policy Docs.',
@@ -485,10 +713,14 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
             const limit = jest.fn().mockReturnValue({ lean });
             const sort = jest.fn().mockReturnValue({ limit });
             model.find = jest.fn().mockReturnValue({ sort });
-            const refs = Array.from({ length: 101 }, (_, index) => ({
-                repositoryId: index % 2 ? 'repo-b' : 'repo-a',
-                pullRequestNumber: index + 1,
-            }));
+            // 101 PRs of repo-a and one of repo-b, which shares number 1.
+            const refs = [
+                ...Array.from({ length: 101 }, (_, index) => ({
+                    repositoryId: 'repo-a',
+                    pullRequestNumber: index + 1,
+                })),
+                { repositoryId: 'repo-b', pullRequestNumber: 1 },
+            ];
 
             const results =
                 await repo.findPullRequestsWithoutDeliveredSuggestionsForApproval(
@@ -497,24 +729,61 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
                     'open',
                 );
 
-            expect(model.find).toHaveBeenCalledTimes(2);
+            const reads = model.find.mock.calls.map(([filter]) => [
+                filter['repository.id'],
+                filter.number.$in.length,
+            ]);
+            expect(reads).toEqual([
+                ['repo-a', 100],
+                ['repo-a', 1],
+                ['repo-b', 1],
+            ]);
             const [filter, projection] = model.find.mock.calls[0];
             expect(filter).toMatchObject({
                 organizationId: 'org-A',
                 status: 'open',
             });
-            expect(filter.$or).toHaveLength(100);
-            expect(filter.$or[0]).toEqual({
-                'repository.id': 'repo-a',
-                'number': 1,
-            });
+            expect(filter.$or).toBeUndefined();
             expect(filter.$nor).toHaveLength(1);
             expect(projection.files).toBeUndefined();
             expect(projection.approvalReasonDeliveryFailure).toBe(1);
             expect(results[0].approvalReasonDeliveryFailure).toEqual(failure);
             expect(sort).toHaveBeenCalledWith({ _id: 1 });
-            expect(limit).toHaveBeenNthCalledWith(1, 100);
-            expect(limit).toHaveBeenNthCalledWith(2, 1);
+            // The unique index bounds each read by the numbers it asks for.
+            expect(limit.mock.calls).toEqual([[100], [1], [1]]);
+        });
+
+        it('reads one repository at a time, since the cron already runs teams side by side', async () => {
+            const pending: Array<() => void> = [];
+            const exec = jest.fn(
+                () => new Promise<any[]>((r) => pending.push(() => r([]))),
+            );
+            const chain = {
+                sort: () => chain,
+                limit: () => chain,
+                lean: () => chain,
+                maxTimeMS: () => ({ exec }),
+            };
+            model.find = jest.fn().mockReturnValue(chain);
+            const flush = () => new Promise((r) => setImmediate(r));
+
+            const call =
+                repo.findPullRequestsWithoutDeliveredSuggestionsForApproval(
+                    'org-A',
+                    ['repo-a', 'repo-b', 'repo-c'].map((repositoryId) => ({
+                        repositoryId,
+                        pullRequestNumber: 1,
+                    })),
+                    'open',
+                );
+            await flush();
+            expect(exec).toHaveBeenCalledTimes(1);
+            while (pending.length) {
+                pending.shift()!();
+                await flush();
+            }
+            await call;
+            expect(exec).toHaveBeenCalledTimes(3);
         });
     });
 
@@ -705,6 +974,60 @@ describe('PullRequestsRepository — multi-tenant filter coverage', () => {
                 'files.suggestions.id': 'sugg-id-1',
             });
             expect(options).toMatchObject({ projection: { _id: 1 } });
+        });
+    });
+
+    describe('updateSuggestion for a known PR', () => {
+        const PR_ID = '6650f1c2a1b2c3d4e5f60718';
+
+        it('finds the PR by its _id instead of searching the organization for the suggestion', async () => {
+            await repo.updateSuggestion(
+                'sugg-id-1',
+                { implementationStatus: 'implemented' } as any,
+                ORG,
+                { pullRequestId: PR_ID, returnDocument: false },
+            );
+
+            const [filter] = findOneAndUpdate.mock.calls[0];
+            expect(filter).toMatchObject({
+                '_id': PR_ID,
+                'files.suggestions.id': 'sugg-id-1',
+                'organizationId': 'org-A',
+            });
+        });
+
+        it('keeps the PR _id under a status condition too', async () => {
+            await repo.updateSuggestion(
+                'sugg-id-1',
+                { implementationStatus: 'implemented' } as any,
+                ORG,
+                {
+                    pullRequestId: PR_ID,
+                    implementationStatusNotIn: ['implemented'] as any,
+                },
+            );
+
+            const [filter] = findOneAndUpdate.mock.calls[0];
+            expect(filter).toMatchObject({
+                _id: PR_ID,
+                organizationId: 'org-A',
+            });
+        });
+
+        it('falls back to the suggestion id when the PR id is not an ObjectId', async () => {
+            await repo.updateSuggestion(
+                'sugg-id-1',
+                { implementationStatus: 'implemented' } as any,
+                ORG,
+                { pullRequestId: 'legacy-id', returnDocument: false },
+            );
+
+            const [filter] = findOneAndUpdate.mock.calls[0];
+            expect(filter).not.toHaveProperty('_id');
+            expect(filter).toMatchObject({
+                'files.suggestions.id': 'sugg-id-1',
+                'organizationId': 'org-A',
+            });
         });
     });
 

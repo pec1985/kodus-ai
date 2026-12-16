@@ -12,6 +12,15 @@ export interface InboxHealthStats {
     oldestProcessing?: Date;
 }
 
+/** Who held messages a reclaim is about to take, and since when. */
+export interface StaleInboxHolder {
+    /** The worker's hostname: one per ECS task (awsvpc). */
+    lockedBy: string;
+    count: number;
+    oldestLockedAt?: string;
+    newestLockedAt?: string;
+}
+
 export interface IInboxMessageRepository {
     claim(
         messageId: string,
@@ -62,6 +71,10 @@ export interface IInboxMessageRepository {
         consumerId: string,
         olderThan: Date,
     ): Promise<number>;
+    staleHoldersByConsumer(
+        consumerId: string,
+        olderThan: Date,
+    ): Promise<StaleInboxHolder[]>;
     /**
      * Releases every PROCESSING lock held by the given instance (hostname).
      * Used during graceful shutdown so new workers can reclaim the messages
@@ -69,6 +82,12 @@ export interface IInboxMessageRepository {
      */
     releaseAllByInstance(lockedBy: string): Promise<number>;
     deleteProcessedOlderThan(date: Date): Promise<number>;
+    /**
+     * Deletes messages that never reached PROCESSED, last touched and last
+     * due before `date`. Nothing claims them again by then, and while they
+     * stay the job they point to can never be deleted.
+     */
+    deleteUnprocessedOlderThan(date: Date): Promise<number>;
     getHealthStats(): Promise<InboxHealthStats>;
 }
 

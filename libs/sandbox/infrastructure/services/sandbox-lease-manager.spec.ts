@@ -52,9 +52,10 @@ function makeMockLeaseRepo(): jest.Mocked<SandboxLeaseRepository> {
         findExpired: jest.fn().mockResolvedValue([]),
         delete: jest.fn().mockResolvedValue(undefined),
         retire: jest.fn().mockResolvedValue(undefined),
-        setKillAt: jest.fn().mockResolvedValue(undefined),
+        setKillAt: jest.fn().mockResolvedValue(true),
         clearKillAt: jest.fn().mockResolvedValue(undefined),
         findReadyToKill: jest.fn().mockResolvedValue([]),
+        detachIdle: jest.fn(async (id: string) => id),
         claimCleanup: jest.fn().mockResolvedValue(null),
         completeCleanup: jest.fn().mockResolvedValue(true),
         failCleanup: jest.fn().mockResolvedValue(true),
@@ -272,6 +273,7 @@ describe('SandboxLeaseManager', () => {
         // (creator path — without cloneParams — uses null sandbox for initial CREATING→READY)
         expect(Sandbox.connect).toHaveBeenCalledWith('e2b-poll-sandbox', {
             apiKey: 'test-e2b-key',
+            timeoutMs: 300_000,
         });
 
         // Key invariant: createSandboxWithRepo NOT called without cloneParams
@@ -282,6 +284,73 @@ describe('SandboxLeaseManager', () => {
     });
 
     // ─── Test 3: invalidate via PR-close (soft-drain + delete) ───────────
+
+    it('protects shared leases from immediate graph checkout retirement', async () => {
+        await expect(
+            manager.retireSingleUseCheckout(
+                '7e2e97b8-aefa-422e-92d4-30b378c0332e:repo:77',
+                'shared',
+            ),
+        ).rejects.toEqual(
+            new Error(
+                'Only a single-use graph checkout can be retired immediately',
+            ),
+        );
+        expect(leaseRepo.retire).not.toHaveBeenCalled();
+    });
+
+    // QA #2626: a discarded graph checkout ran until the next idle-kill tick.
+    it('kills a retired graph checkout without waiting for the idle-kill cron', async () => {
+        const prKey = '7e2e97b8-aefa-422e-92d4-30b378c0332e:repo:graph:job-1';
+        const retiredId = '7e2e97b8-aefa-422e-92d4-30b378c0332e:retired:stale';
+        leaseRepo.retire.mockResolvedValueOnce(retiredId);
+
+        await manager.retireSingleUseCheckout(prKey, 'stale');
+
+        expect(leaseRepo.retire).toHaveBeenCalledWith(prKey, 'stale', {
+            idleKillAt: expect.any(Date),
+            busyKillAt: expect.any(Date),
+        });
+        expect(Sandbox.kill).toHaveBeenCalledWith('stale', {
+            apiKey: 'test-e2b-key',
+        });
+        expect(leaseRepo.delete).toHaveBeenCalledWith(retiredId);
+        expect(leaseRepo.retire.mock.invocationCallOrder[0]).toBeLessThan(
+            (Sandbox.kill as jest.Mock).mock.invocationCallOrder[0],
+        );
+    });
+
+    it('reports a retired record left behind, not a failed kill, when only the delete fails', async () => {
+        const warn = jest.spyOn((manager as any).logger, 'warn');
+        leaseRepo.retire.mockResolvedValueOnce('org:retired:stale');
+        leaseRepo.delete.mockRejectedValueOnce(new Error('mongo down'));
+
+        await expect(
+            manager.retireSingleUseCheckout('org:repo:graph:job-1', 'stale'),
+        ).resolves.toBeUndefined();
+
+        expect(Sandbox.kill).toHaveBeenCalledWith('stale', {
+            apiKey: 'test-e2b-key',
+        });
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls[0][0]).toHaveProperty(
+            'message',
+            'SandboxLeaseManager: retired lease record of a killed sandbox was not deleted, idle-kill cron removes it sandboxId="stale" prKey="org:repo:graph:job-1"',
+        );
+    });
+
+    it('leaves a retired graph checkout to the idle-kill cron when the kill fails', async () => {
+        leaseRepo.retire.mockResolvedValueOnce('org:retired:stale');
+        (Sandbox.kill as jest.Mock).mockRejectedValueOnce(
+            new Error('503: unavailable'),
+        );
+
+        await expect(
+            manager.retireSingleUseCheckout('org:repo:graph:job-1', 'stale'),
+        ).resolves.toBeUndefined();
+
+        expect(leaseRepo.delete).not.toHaveBeenCalled();
+    });
 
     it('invalidate: soft-drains 60s and retires the lease so the idle-kill cron kills the sandbox', async () => {
         const prKey = '7e2e97b8-aefa-422e-92d4-30b378c0332e:repo:77';
@@ -345,6 +414,7 @@ describe('SandboxLeaseManager', () => {
         await expect(
             manager.acquire(prKey, 'review', undefined, {
                 cloneUrl: 'https://github.com/org/repo.git',
+                authToken: '',
                 branch: 'feature',
                 prNumber: 78,
                 platform: 'GITHUB' as any,
@@ -1297,6 +1367,121 @@ describe('SandboxLeaseManager', () => {
         expect(leaseRepo.delete).not.toHaveBeenCalled();
     });
 
+    // ─── Test 9c: single-use release stops compute now (#2626) ────────────
+
+    async function acquireAndReleaseWith(
+        idleMs: number,
+        claim: Record<string, unknown> | null = {
+            _id: 'claimed',
+            leaseCount: 0,
+            state: 'READY',
+            sandboxId: 'graph-sandbox',
+        },
+    ) {
+        const prKey = '7e2e97b8-aefa-422e-92d4-30b378c0332e:repo:202';
+
+        leaseRepo.upsertAcquire.mockResolvedValue({
+            _id: prKey,
+            leaseCount: 1,
+            state: 'CREATING',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+        } as any);
+        leaseRepo.findByPrKey.mockResolvedValue({
+            _id: prKey,
+            leaseCount: 1,
+            state: 'READY',
+            sandboxId: '',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+        } as any);
+
+        const result = await manager.acquire(prKey, 'graph-build');
+
+        leaseRepo.decrementLease.mockResolvedValue({
+            _id: prKey,
+            leaseCount: 0,
+            state: 'READY',
+            sandboxId: 'graph-sandbox',
+            createdAt: new Date(),
+            expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+        } as any);
+        leaseRepo.claimCleanup.mockResolvedValue(
+            claim ? ({ ...claim, _id: prKey } as any) : null,
+        );
+
+        const before = Date.now();
+        await manager.release(result.leaseId, { idleMs });
+
+        return { prKey, before };
+    }
+
+    it('release with idleMs 0 claims the lease with killAt, kills and completes cleanup', async () => {
+        const { prKey, before } = await acquireAndReleaseWith(0);
+
+        // Claim and killAt are one write, and the claim only wins while
+        // leaseCount is still 0.
+        expect(leaseRepo.claimCleanup).toHaveBeenCalledTimes(1);
+        const [claimedKey, claimedSandbox, requireZero, claimedKillAt] = (
+            leaseRepo.claimCleanup as jest.Mock
+        ).mock.calls[0];
+        expect(claimedKey).toBe(prKey);
+        expect(claimedSandbox).toBe('graph-sandbox');
+        expect(requireZero).toBe(true);
+        expect(claimedKillAt).toBeInstanceOf(Date);
+        expect(claimedKillAt.getTime()).toBeGreaterThanOrEqual(before);
+        expect(claimedKillAt.getTime()).toBeLessThanOrEqual(Date.now() + 50);
+
+        expect(Sandbox.kill).toHaveBeenCalledWith('graph-sandbox', {
+            apiKey: 'test-e2b-key',
+        });
+        expect(leaseRepo.completeCleanup).toHaveBeenCalledWith(
+            prKey,
+            'graph-sandbox',
+        );
+        // No idle window to defend: the provider timeout is not what stops it.
+        expect(Sandbox.setTimeout).not.toHaveBeenCalled();
+    });
+
+    it('release with idleMs 0 keeps the claim and killAt when the kill fails', async () => {
+        (Sandbox.kill as jest.Mock).mockRejectedValueOnce(
+            new Error('provider unavailable'),
+        );
+
+        await acquireAndReleaseWith(0);
+
+        // The kill is attempted; the lease stays for the cron to retry.
+        expect(Sandbox.kill).toHaveBeenCalledWith('graph-sandbox', {
+            apiKey: 'test-e2b-key',
+        });
+        expect(leaseRepo.completeCleanup).not.toHaveBeenCalled();
+        expect(leaseRepo.delete).not.toHaveBeenCalled();
+        expect(leaseRepo.retire).not.toHaveBeenCalled();
+        // FAILED is the local-cleanup marker; stamping it would reject every
+        // later acquire for the key.
+        expect(leaseRepo.failCleanup).not.toHaveBeenCalled();
+        const [, , , claimedKillAt] = (leaseRepo.claimCleanup as jest.Mock).mock
+            .calls[0];
+        expect(claimedKillAt.getTime()).toBeLessThanOrEqual(Date.now() + 50);
+    });
+
+    it('release with idleMs 0 leaves the sandbox alone when it loses the cleanup claim', async () => {
+        // A concurrent acquire re-upped leaseCount before the claim: the doc is
+        // no longer single-use, so nothing may be killed or deleted.
+        const { prKey } = await acquireAndReleaseWith(0, null);
+
+        expect(leaseRepo.claimCleanup).toHaveBeenCalledWith(
+            prKey,
+            'graph-sandbox',
+            true,
+            expect.any(Date),
+        );
+        expect(Sandbox.kill).not.toHaveBeenCalled();
+        expect(leaseRepo.completeCleanup).not.toHaveBeenCalled();
+        expect(leaseRepo.failCleanup).not.toHaveBeenCalled();
+        expect(leaseRepo.delete).not.toHaveBeenCalled();
+    });
+
     // ─── Test 9d: acquire clears killAt atomically (warm reuse) ───────────
 
     it('acquire clears killAt on the lease doc so any worker preserves warm reuse', async () => {
@@ -1320,6 +1505,7 @@ describe('SandboxLeaseManager', () => {
         // Joiner connects to the still-running sandbox
         expect(Sandbox.connect).toHaveBeenCalledWith('warm-sandbox', {
             apiKey: 'test-e2b-key',
+            timeoutMs: 300_000,
         });
     });
 
@@ -1457,14 +1643,21 @@ describe('SandboxLeaseManager', () => {
         expect(result.wasCreated).toBe(false);
         // The sync ran BEFORE the sandbox was handed back — exact command
         // built by syncE2BSandboxRepo for a PR-mode, authenticated GitHub sync.
-        expect(run).toHaveBeenCalledWith(
-            expect.stringContaining(
-                "git -c http.extraHeader=\"$GIT_AUTH_HEADER\" fetch --depth=1 'https://github.com/org/repo.git' 'refs/pull/301/head' && git checkout -f FETCH_HEAD",
-            ),
-            expect.objectContaining({
-                envs: expect.objectContaining({ GIT_AUTH_HEADER: expect.any(String) }),
-            }),
-        );
+        expect(run.mock.calls[0]).toEqual([
+            "cd /home/user/repo && git fetch --depth=1 'https://github.com/org/repo.git' 'refs/pull/301/head' && git checkout -f FETCH_HEAD && git clean -fd",
+            {
+                timeoutMs: 300000,
+                envs: {
+                    GIT_CONFIG_COUNT: '2',
+                    GIT_CONFIG_KEY_0: 'http.https://github.com/.extraHeader',
+                    GIT_CONFIG_VALUE_0:
+                        'Authorization: Basic ' +
+                        Buffer.from('x-access-token:token').toString('base64'),
+                    GIT_CONFIG_KEY_1: 'core.hooksPath',
+                    GIT_CONFIG_VALUE_1: '/dev/null',
+                },
+            },
+        ]);
     });
 
     it('joiner WITH cloneParams skips the destructive sync when another consumer is still active', async () => {
@@ -1635,6 +1828,7 @@ describe('SandboxLeaseManager', () => {
             const { sandbox } = await manager.acquire(prKey, 'conversation');
             expect(Sandbox.connect).toHaveBeenCalledWith('e2b-reused', {
                 apiKey: 'test-e2b-key',
+                timeoutMs: 300_000,
             });
             expect(sandbox.privilegesDropped).toBe(expected);
         },
@@ -1680,6 +1874,615 @@ describe('SandboxLeaseManager', () => {
             30_000, // not the 5min default
             { apiKey: 'test-e2b-key' },
         );
+    });
+
+    // How long a checkout stays held after its last use (#2628)
+    describe('sandbox usage', () => {
+        const prKey = '7e2e97b8-aefa-422e-92d4-30b378c0332e:repo:77';
+
+        // A release waits for the holder's commands to stay quiet for 1s
+        beforeEach(() => {
+            jest.useFakeTimers({
+                doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'],
+            });
+        });
+        afterEach(() => jest.useRealTimers());
+        const goQuiet = () => jest.advanceTimersByTimeAsync(1_000);
+
+        const acquireCreated = async () => {
+            leaseRepo.upsertAcquire.mockResolvedValue({
+                _id: prKey,
+                leaseCount: 1,
+                state: 'CREATING',
+                createdAt: new Date(),
+                expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+            } as any);
+            leaseRepo.findByPrKey.mockResolvedValue({
+                _id: prKey,
+                leaseCount: 1,
+                state: 'READY',
+                sandboxId: '',
+                createdAt: new Date(),
+                expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+            } as any);
+            return manager.acquire(prKey, 'review', undefined, {
+                cloneUrl: 'https://github.com/org/repo.git',
+                authToken: 'token',
+                branch: 'feature',
+                platform: 'github' as any,
+            });
+        };
+
+        const releasedWith = (leaseCount: number) =>
+            leaseRepo.decrementLease.mockResolvedValue({
+                _id: prKey,
+                leaseCount,
+                state: 'READY',
+                sandboxId: 'review-sandbox-id',
+                createdAt: new Date(),
+                expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+            } as any);
+
+        it('stamps the last command and records the release and the provider stop', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            const provided = await (sandboxProvider.createSandboxWithRepo.mock
+                .results[0].value as Promise<SandboxInstance>);
+
+            expect(sandbox.usage?.()).toEqual({
+                consumer: 'review',
+                acquiredAt: expect.any(Date),
+            });
+
+            await sandbox.remoteCommands.read('src/a.ts', 1, 10);
+            const firstUsedAt = sandbox.usage?.().firstUsedAt;
+            await sandbox.run('git status');
+            expect(provided.remoteCommands.read).toHaveBeenCalledWith(
+                'src/a.ts',
+                1,
+                10,
+            );
+            const lastUsedAt = sandbox.usage?.().lastUsedAt;
+            expect(firstUsedAt).toBeInstanceOf(Date);
+            expect(sandbox.usage?.().firstUsedAt).toBe(firstUsedAt);
+            expect(lastUsedAt).toBeInstanceOf(Date);
+            await goQuiet();
+
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            const usage = sandbox.usage?.();
+            expect(usage?.lastUsedAt).toEqual(lastUsedAt);
+            expect(usage?.releasedAt).toBeInstanceOf(Date);
+            const idleMs =
+                usage!.stopAt!.getTime() - usage!.releasedAt!.getTime();
+            expect(idleMs).toBeGreaterThanOrEqual(29_000);
+            expect(idleMs).toBeLessThanOrEqual(30_000);
+        });
+
+        // The review does not await its release (#2628)
+        it('stamps the release when it starts, before the Mongo writes', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            leaseRepo.decrementLease.mockReturnValueOnce(
+                new Promise(() => {}) as any,
+            );
+
+            void manager.release(leaseId, { idleMs: 30_000 });
+
+            expect(sandbox.usage?.().releasedAt).toBeInstanceOf(Date);
+        });
+
+        it('stops stamping after the release, and logs a use after it once', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            await sandbox.run('git status');
+            const lastUsedAt = sandbox.usage?.().lastUsedAt;
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+            const warn = (manager as any).logger.warn as jest.Mock;
+            warn.mockClear();
+
+            await sandbox.run('git log');
+            await sandbox.remoteCommands.read('src/a.ts', 1, 10);
+
+            expect(sandbox.usage?.().lastUsedAt).toBe(lastUsedAt);
+            expect(warn).toHaveBeenCalledTimes(1);
+            expect(warn.mock.calls[0][0].message).toContain(
+                'sandbox used after release',
+            );
+        });
+
+        const settle = async () => {
+            for (let i = 0; i < 5; i++) {
+                await new Promise((r) => setImmediate(r));
+            }
+        };
+
+        // An orchestrator that times out returns with an agent command still
+        // running: the checkout must outlive it, and the caller (the
+        // pipeline's end) must not wait for it (#2628)
+        it('gives the sandbox back only once a command still running settles, without making the caller wait', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            const provided = await (sandboxProvider.createSandboxWithRepo.mock
+                .results[0].value as Promise<SandboxInstance>);
+            let finish!: (content: string) => void;
+            (provided.readFile as jest.Mock).mockReturnValueOnce(
+                new Promise<string>((resolve) => (finish = resolve)),
+            );
+
+            const reading = sandbox.readFile('src/a.ts');
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            expect(sandbox.usage?.().releasedAt).toBeInstanceOf(Date);
+            expect(leaseRepo.decrementLease).not.toHaveBeenCalled();
+            expect((manager as any).prKeySlots.has(prKey)).toBe(true);
+
+            finish('content');
+            await reading;
+            await settle();
+            expect(leaseRepo.decrementLease).not.toHaveBeenCalled();
+
+            await goQuiet();
+
+            expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+            expect(leaseRepo.setKillAt).toHaveBeenCalledTimes(1);
+            expect((manager as any).prKeySlots.has(prKey)).toBe(false);
+            expect(sandbox.usage?.().firstUsedAt).toBeInstanceOf(Date);
+            expect(sandbox.usage?.().lastUsedAt).toBeUndefined();
+        });
+
+        it('waits for a command started after the release too', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            const provided = await (sandboxProvider.createSandboxWithRepo.mock
+                .results[0].value as Promise<SandboxInstance>);
+            let first!: (value?: unknown) => void;
+            let second!: (value?: unknown) => void;
+            (provided.run as jest.Mock)
+                .mockReturnValueOnce(new Promise<any>((r) => (first = r)))
+                .mockReturnValueOnce(new Promise<any>((r) => (second = r)));
+
+            const a = sandbox.run('sleep 8; cat a.ts');
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+            const b = sandbox.run('cat b.ts');
+
+            first();
+            await a;
+            await settle();
+            expect(leaseRepo.decrementLease).not.toHaveBeenCalled();
+
+            second();
+            await b;
+            await goQuiet();
+            expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+        });
+
+        it('a second release of the same lease decrements nothing', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            const provided = await (sandboxProvider.createSandboxWithRepo.mock
+                .results[0].value as Promise<SandboxInstance>);
+            let finish!: (value?: unknown) => void;
+            (provided.run as jest.Mock).mockReturnValueOnce(
+                new Promise<any>((r) => (finish = r)),
+            );
+            const running = sandbox.run('sleep 8');
+
+            releasedWith(0);
+            await Promise.all([
+                manager.release(leaseId, { idleMs: 30_000 }),
+                manager.release(leaseId, { idleMs: 30_000 }),
+            ]);
+            finish();
+            await running;
+            await goQuiet();
+
+            expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+        });
+
+        it('gives the sandbox back after the cap when a command never settles', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            const provided = await (sandboxProvider.createSandboxWithRepo.mock
+                .results[0].value as Promise<SandboxInstance>);
+            (provided.run as jest.Mock).mockReturnValueOnce(
+                new Promise(() => {}),
+            );
+            void sandbox.run('hangs');
+            const warn = (manager as any).logger.warn as jest.Mock;
+
+            jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+            try {
+                releasedWith(0);
+                await manager.release(leaseId, { idleMs: 30_000 });
+                await settle();
+                expect(leaseRepo.decrementLease).not.toHaveBeenCalled();
+
+                jest.advanceTimersByTime(6 * 60 * 1000);
+                await settle();
+            } finally {
+                jest.useRealTimers();
+            }
+
+            expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+            const gaveUp = warn.mock.calls.filter(
+                ([entry]) =>
+                    entry.message ===
+                    `SandboxLeaseManager: release gave up waiting for the holder's running commands leaseId="${leaseId}" prKey="${prKey}"`,
+            );
+            expect(gaveUp).toHaveLength(1);
+            expect(gaveUp[0][0].metadata).toEqual({
+                leaseId,
+                prKey,
+                running: 1,
+                stillRunning: 1,
+                waitedMs: 6 * 60 * 1000,
+            });
+        });
+
+        it('releases at once when the holder has been quiet', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            await sandbox.run('git status');
+            await goQuiet();
+
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+        });
+
+        // A tool can run two commands back to back (an outline-first read
+        // reads the file, then reads it again): a running count of 0 between
+        // them is not the holder being done (#2628)
+        it('keeps the sandbox through a tool that runs two commands back to back', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            const provided = await (sandboxProvider.createSandboxWithRepo.mock
+                .results[0].value as Promise<SandboxInstance>);
+            let finishFirst!: (content: string) => void;
+            let finishSecond!: (content: string) => void;
+            (provided.readFile as jest.Mock)
+                .mockReturnValueOnce(
+                    new Promise<string>((resolve) => (finishFirst = resolve)),
+                )
+                .mockReturnValueOnce(
+                    new Promise<string>((resolve) => (finishSecond = resolve)),
+                );
+
+            const tool = (async () => {
+                await sandbox.readFile('a.ts');
+                return sandbox.readFile('a.ts');
+            })();
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            finishFirst('first');
+            await settle();
+            // The second read runs 800ms: past where the first one's quiet
+            // window would have ended
+            await jest.advanceTimersByTimeAsync(800);
+            finishSecond('again');
+            await expect(tool).resolves.toBe('again');
+
+            await jest.advanceTimersByTimeAsync(999);
+            expect(leaseRepo.decrementLease).not.toHaveBeenCalled();
+
+            await jest.advanceTimersByTimeAsync(1);
+            expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+        });
+
+        // astGrep writes its config, reads its rule file from the target
+        // branch (not a sandbox command), then writes it and scans: the
+        // release lands in the read and must not give the checkout back
+        // before the scan (#2628)
+        it('keeps the sandbox through a held call that waits on something else between its commands', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            const provided = await (sandboxProvider.createSandboxWithRepo.mock
+                .results[0].value as Promise<SandboxInstance>);
+            let finishScan!: () => void;
+            (provided.run as jest.Mock)
+                .mockResolvedValueOnce({ stdout: '', exitCode: 0 })
+                .mockReturnValueOnce(
+                    new Promise<any>(
+                        (resolve) =>
+                            (finishScan = () =>
+                                resolve({ stdout: 'match', exitCode: 0 })),
+                    ),
+                );
+            let finishRead!: (rules: string) => void;
+            const readRules = new Promise<string>(
+                (resolve) => (finishRead = resolve),
+            );
+
+            const call = sandbox.remoteCommands.hold!(async () => {
+                await sandbox.run('write sgconfig.yml');
+                const rules = await readRules;
+                return sandbox.run(`scan ${rules}`);
+            });
+            await settle();
+            releasedWith(0);
+
+            // The read takes 6s: well past the config write's quiet window
+            await jest.advanceTimersByTimeAsync(1_000);
+            await manager.release(leaseId, { idleMs: 30_000 });
+            await jest.advanceTimersByTimeAsync(5_000);
+            expect(leaseRepo.decrementLease).not.toHaveBeenCalled();
+
+            finishRead('rules.yml');
+            await settle();
+            expect(provided.run).toHaveBeenLastCalledWith('scan rules.yml');
+            await jest.advanceTimersByTimeAsync(2_000);
+            expect(leaseRepo.decrementLease).not.toHaveBeenCalled();
+
+            finishScan();
+            await expect(call).resolves.toEqual({
+                stdout: 'match',
+                exitCode: 0,
+            });
+            await jest.advanceTimersByTimeAsync(999);
+            expect(leaseRepo.decrementLease).not.toHaveBeenCalled();
+
+            await jest.advanceTimersByTimeAsync(1);
+            expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+        });
+
+        it('does not stamp a held call as a use of the sandbox', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+
+            await expect(
+                sandbox.remoteCommands.hold!(async () => 'read elsewhere'),
+            ).resolves.toBe('read elsewhere');
+            await goQuiet();
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            expect(sandbox.usage?.().firstUsedAt).toBeUndefined();
+            expect(sandbox.usage?.().lastUsedAt).toBeUndefined();
+            expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+        });
+
+        const usesAfterRelease = () =>
+            ((manager as any).logger.warn as jest.Mock).mock.calls.filter(
+                ([entry]) =>
+                    String(entry.message).includes(
+                        'sandbox used after release',
+                    ),
+            );
+
+        it('does not log a use after release for the commands of a call held since before it', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            let finishRead!: () => void;
+            const readRules = new Promise<void>(
+                (resolve) => (finishRead = resolve),
+            );
+            const call = sandbox.remoteCommands.hold!(async () => {
+                await sandbox.run('write sgconfig.yml');
+                await readRules;
+                await sandbox.run('write rules.yml');
+                return sandbox.run('scan');
+            });
+            await settle();
+            const lastUsedAt = sandbox.usage?.().lastUsedAt;
+
+            await jest.advanceTimersByTimeAsync(1_000);
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+            finishRead();
+            await call;
+
+            expect(usesAfterRelease()).toHaveLength(0);
+            expect(sandbox.usage?.().lastUsedAt).toBe(lastUsedAt);
+
+            await sandbox.run('git log');
+            expect(usesAfterRelease()).toHaveLength(1);
+        });
+
+        it('logs a use after release for a call held only after it', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            await sandbox.remoteCommands.hold!(() => sandbox.run('git log'));
+
+            expect(usesAfterRelease()).toHaveLength(1);
+        });
+
+        // A process that exits right after a release (a security-scan slice
+        // child closes Nest, then exits) must still decrement the lease
+        describe('at shutdown', () => {
+            it('finishes a release still in its quiet window before Mongo closes', async () => {
+                const { sandbox, leaseId } = await acquireCreated();
+                await sandbox.run('git log -1');
+
+                releasedWith(0);
+                await manager.release(leaseId, { idleMs: 30_000 });
+                expect(leaseRepo.decrementLease).not.toHaveBeenCalled();
+
+                await manager.beforeApplicationShutdown();
+
+                expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+                expect(leaseRepo.setKillAt).toHaveBeenCalledTimes(1);
+            });
+
+            it('stops waiting for a command that is still running', async () => {
+                const { sandbox, leaseId } = await acquireCreated();
+                const provided = await (sandboxProvider.createSandboxWithRepo
+                    .mock.results[0].value as Promise<SandboxInstance>);
+                (provided.run as jest.Mock).mockReturnValueOnce(
+                    new Promise(() => {}),
+                );
+                void sandbox.run('hangs');
+
+                releasedWith(0);
+                await manager.release(leaseId, { idleMs: 30_000 });
+                await manager.beforeApplicationShutdown();
+
+                expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+                const warn = (manager as any).logger.warn as jest.Mock;
+                expect(
+                    warn.mock.calls.filter(
+                        ([entry]) =>
+                            entry.message ===
+                            `SandboxLeaseManager: release stopped waiting for the holder's running commands at shutdown leaseId="${leaseId}" prKey="${prKey}"`,
+                    ),
+                ).toHaveLength(1);
+            });
+
+            it('gives back at once a release that arrives during shutdown', async () => {
+                const { sandbox, leaseId } = await acquireCreated();
+                await sandbox.run('git log -1');
+                await manager.beforeApplicationShutdown();
+
+                releasedWith(0);
+                await manager.release(leaseId, { idleMs: 30_000 });
+
+                expect(leaseRepo.decrementLease).toHaveBeenCalledTimes(1);
+            });
+        });
+
+        it('decrements only the lease on the sandbox it was given', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            await goQuiet();
+
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            expect(leaseRepo.decrementLease).toHaveBeenCalledWith(
+                prKey,
+                sandbox.sandboxId,
+            );
+        });
+
+        // The lease was retired and a new one created for the prKey (a
+        // joiner whose connect failed cold-created it): this release must
+        // leave the new holder's lease alone (#2628)
+        it('schedules nothing when its lease was replaced', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            await goQuiet();
+            leaseRepo.decrementLease.mockResolvedValueOnce(null);
+
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            expect(leaseRepo.setKillAt).not.toHaveBeenCalled();
+            expect(sandbox.usage?.().stopAt).toBeUndefined();
+        });
+
+        it('stamps a command that fails too', async () => {
+            const { sandbox } = await acquireCreated();
+            const provided = await (sandboxProvider.createSandboxWithRepo.mock
+                .results[0].value as Promise<SandboxInstance>);
+            (provided.readFile as jest.Mock).mockRejectedValueOnce(
+                new Error('ENOENT'),
+            );
+
+            await expect(sandbox.readFile('missing')).rejects.toThrow('ENOENT');
+
+            expect(sandbox.usage?.().lastUsedAt).toBeInstanceOf(Date);
+        });
+
+        // A review releases before publishing: E2B must not hold its comments
+        it("does not wait for E2B's idle timeout to release", async () => {
+            const { leaseId } = await acquireCreated();
+            jest.spyOn(Sandbox, 'setTimeout').mockReturnValueOnce(
+                new Promise(() => {}),
+            );
+
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            expect(Sandbox.setTimeout).toHaveBeenCalledWith(
+                'review-sandbox-id',
+                30_000,
+                { apiKey: 'test-e2b-key' },
+            );
+            expect(leaseRepo.setKillAt).toHaveBeenCalled();
+        });
+
+        // A holder that joins between the decrement and killAt keeps the
+        // sandbox: no kill, no E2B timeout (#2628)
+        it('schedules nothing when a holder joined before killAt was written', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+            const setTimeoutSpy = jest
+                .spyOn(Sandbox, 'setTimeout')
+                .mockResolvedValue(undefined as any);
+            leaseRepo.setKillAt.mockResolvedValueOnce(false);
+
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+            await new Promise((r) => setImmediate(r));
+
+            expect(sandbox.usage?.().stopAt).toBeUndefined();
+            expect(setTimeoutSpy).not.toHaveBeenCalled();
+        });
+
+        it('gives a sandbox held again its time back when the idle timeout landed after the joiner', async () => {
+            const { leaseId } = await acquireCreated();
+            const setTimeoutSpy = jest
+                .spyOn(Sandbox, 'setTimeout')
+                .mockResolvedValue(undefined as any);
+            const expiresAt = new Date(Date.now() + 20 * 60 * 1000);
+            leaseRepo.findByPrKey.mockResolvedValue({
+                _id: prKey,
+                leaseCount: 1,
+                state: 'READY',
+                sandboxId: 'review-sandbox-id',
+                expiresAt,
+            } as any);
+
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+
+            expect(setTimeoutSpy).toHaveBeenCalledTimes(2);
+            expect(setTimeoutSpy.mock.calls[0][1]).toBe(30_000);
+            const restored = setTimeoutSpy.mock.calls[1][1];
+            expect(restored).toBeGreaterThan(19 * 60 * 1000);
+            expect(restored).toBeLessThanOrEqual(20 * 60 * 1000);
+        });
+
+        it('leaves the idle timeout when nobody joined', async () => {
+            const { leaseId } = await acquireCreated();
+            const setTimeoutSpy = jest
+                .spyOn(Sandbox, 'setTimeout')
+                .mockResolvedValue(undefined as any);
+            leaseRepo.findByPrKey.mockResolvedValue({
+                _id: prKey,
+                leaseCount: 0,
+                state: 'READY',
+                sandboxId: 'review-sandbox-id',
+                killAt: new Date(Date.now() + 30_000),
+                expiresAt: new Date(Date.now() + 20 * 60 * 1000),
+            } as any);
+
+            releasedWith(0);
+            await manager.release(leaseId, { idleMs: 30_000 });
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+
+            expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+            expect(setTimeoutSpy.mock.calls[0][1]).toBe(30_000);
+        });
+
+        it('records no stop when another holder keeps the sandbox', async () => {
+            const { sandbox, leaseId } = await acquireCreated();
+
+            releasedWith(1);
+            await manager.release(leaseId, { idleMs: 30_000 });
+
+            expect(sandbox.usage?.().releasedAt).toBeInstanceOf(Date);
+            expect(sandbox.usage?.().stopAt).toBeUndefined();
+            expect(leaseRepo.setKillAt).not.toHaveBeenCalled();
+        });
+
+        it('hands the null sandbox out as it is', async () => {
+            manager = makeLeaseManager(
+                leaseRepo,
+                makeMockSandboxProvider(false),
+                configService,
+            );
+
+            const { sandbox } = await acquireCreated();
+
+            expect(sandbox.type).toBe('null');
+            expect(sandbox.usage).toBeUndefined();
+        });
     });
 
     // ─── Test 9: mid-create invalidation kills the sandbox ────────────────

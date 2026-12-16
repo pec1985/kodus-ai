@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import NextLink from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Skeleton } from "@components/ui/skeleton";
+import { usePermission } from "@services/permissions/hooks";
+import { Action, ResourceType } from "@services/permissions/types";
 import {
     useInfinitePullRequestExecutions,
     usePullRequestFiles,
@@ -12,13 +14,21 @@ import {
     type PullRequestExecution,
     type PullRequestFile,
 } from "@services/pull-requests";
+import { mainRunOf } from "@services/runtime/model/pull-request-runs";
+import { prefetchRuntimeRun } from "@services/runtime/queries";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeftIcon } from "lucide-react";
+import { parseAsStringLiteral, useQueryState } from "nuqs";
 // Review screen — ported from the `try` app: a max-w page that scrolls as a
 // whole, with sticky left (file tree) and right (issues/metadata) rails and a
 // center column carrying the PR header + diff.
 import { ErrorBoundary, type FallbackProps } from "react-error-boundary";
+import { useFeatureFlags } from "src/app/(app)/settings/_components/context";
+import { isReleasedTo } from "src/core/config/feature-flags";
 import { useSelectedTeamId } from "src/core/providers/selected-team-context";
 
+import { BusinessLogicCard } from "./business-logic-card";
+import { DecisionCard } from "./decision-card";
 import { DiffViewer } from "./diff-viewer";
 import {
     effectiveReviewStatus,
@@ -27,6 +37,8 @@ import {
     type ReviewRunStatus,
 } from "./review-run-status";
 import { ReviewStateProvider, useReviewStore } from "./review-store";
+import { usePrRuntime } from "./runtime-card";
+import { PrRuntimeTab } from "./runtime-tab";
 import { adaptForTryDiffViewer, buildHeaderPrInfo } from "./try-port/adapt";
 import { CommitsList } from "./try-port/CommitsList";
 import { FileTree, type FileTreeMode } from "./try-port/FileTree";
@@ -235,12 +247,30 @@ export function ReviewPageClient({
         ? repoFullName.split("/").pop()
         : repoFullName;
 
-    // Get full file diffs from Git provider
+    // A nameless request makes the API enumerate repositories. Only use
+    // that fallback once both sources settle or the metadata budget expires.
+    const pendingName =
+        !repoName && (suggestionsLoading || (!runPages && !lastFetchFailed));
+    const identity = JSON.stringify([teamId, repositoryId, prNumber]);
+    const [expiredIdentity, setExpiredIdentity] = useState<string>();
+    useEffect(() => {
+        if (!pendingName || !teamId) return;
+        const timer = setTimeout(() => setExpiredIdentity(identity), 3000);
+        return () => clearTimeout(timer);
+    }, [pendingName, identity, teamId]);
+    const waitingForName = pendingName && expiredIdentity !== identity;
+
     const {
         data: filesData,
         isLoading: filesLoading,
         error: filesError,
-    } = usePullRequestFiles(repositoryId, prNumber, teamId, repoName);
+    } = usePullRequestFiles(
+        repositoryId,
+        prNumber,
+        teamId,
+        repoName,
+        !waitingForName,
+    );
 
     // Derive these through useMemo so their reference is stable across renders
     // while the underlying query data is unchanged. Without it, `?? []` (and
@@ -299,9 +329,13 @@ export function ReviewPageClient({
                 prLevelSuggestions={prLevelSuggestions}
                 patchFiles={patchFiles}
                 commits={commits}
-                patchesLoading={filesLoading}
+                commitsUnavailable={
+                    !!filesData?.data?.commitsUnavailable || !!filesError
+                }
+                patchesLoading={waitingForName || filesLoading}
                 patchesError={filesError}
                 prNumber={prNumber}
+                repositoryId={repositoryId}
                 prUrl={prExecution?.url}
                 repositoryName={
                     suggestionsData?.data?.repositoryFullName ??
@@ -349,9 +383,11 @@ function ReviewLayout({
     prLevelSuggestions,
     patchFiles,
     commits,
+    commitsUnavailable,
     patchesLoading,
     patchesError,
     prNumber,
+    repositoryId,
     prUrl,
     repositoryName,
 }: {
@@ -361,14 +397,48 @@ function ReviewLayout({
     prLevelSuggestions: any[];
     patchFiles: PullRequestFile[];
     commits: PullRequestCommit[];
+    commitsUnavailable: boolean;
     patchesLoading: boolean;
     patchesError?: Error | null;
     prNumber: number;
+    repositoryId: string;
     prUrl?: string;
     repositoryName?: string;
 }) {
     const { state, dispatch, navigateFile } = useReviewStore();
-    const [activeTab, setActiveTab] = useState<PrTab>("review");
+    // The Kody Runtime tab (screen 8) for whoever can read this repo's Runs.
+    // Hidden from an org Kody Runtime (catalog alpha) is not released to.
+    const runtimeReleased = isReleasedTo("kodyRuntime", useFeatureFlags());
+    const canReadRuntimePermission = usePermission(
+        Action.Read,
+        ResourceType.RuntimeRun,
+        repositoryId,
+    );
+    const canReadRuntime = runtimeReleased && canReadRuntimePermission;
+    const tabs: PrTab[] = canReadRuntime
+        ? ["review", "runtime", "commits"]
+        : WEB_TABS;
+    // The latest Run, its environment and its regressions: read by the Proof tab badge.
+    const queryClient = useQueryClient();
+    const prRuntime = usePrRuntime(repositoryId, prNumber, canReadRuntime);
+    const latestRuntimeRunId = prRuntime
+        ? mainRunOf(prRuntime)?.runId
+        : undefined;
+    useEffect(() => {
+        if (canReadRuntime && latestRuntimeRunId) {
+            prefetchRuntimeRun(queryClient, latestRuntimeRunId);
+        }
+    }, [canReadRuntime, latestRuntimeRunId, queryClient]);
+    const [requestedTab, setActiveTab] = useQueryState(
+        "tab",
+        parseAsStringLiteral([
+            "review",
+            "commits",
+            "runtime",
+        ] as const).withDefault("review"),
+    );
+    const activeTab =
+        requestedTab === "runtime" && !canReadRuntime ? "review" : requestedTab;
     // Folder tree vs. role-grouped cohorts. Persisted so the choice sticks
     // across PRs. Applied AFTER mount (not in the initializer) so the server
     // and the first client render agree on the "tree" default — reading
@@ -401,9 +471,20 @@ function ReviewLayout({
                 patchFiles,
                 prNumber,
                 repositoryName,
-                commitsCount: commits.length,
+                commitsCount:
+                    commitsUnavailable || patchesLoading
+                        ? undefined
+                        : commits.length,
             }),
-        [execution, patchFiles, prNumber, repositoryName, commits.length],
+        [
+            execution,
+            patchFiles,
+            prNumber,
+            repositoryName,
+            commits.length,
+            commitsUnavailable,
+            patchesLoading,
+        ],
     );
 
     // File tree + right-sidebar both want the diff-file metadata and a flat
@@ -414,8 +495,9 @@ function ReviewLayout({
             adaptForTryDiffViewer({
                 patchFiles,
                 suggestions: fileSuggestions,
+                prLevelSuggestions,
             }),
-        [patchFiles, fileSuggestions],
+        [patchFiles, fileSuggestions, prLevelSuggestions],
     );
 
     // The right rail only ever holds findings on the web app (checks /
@@ -424,6 +506,9 @@ function ReviewLayout({
     // column, so drop the rail entirely and let the diff column reclaim the
     // width — the all-clear reads off the full-width summary bar instead.
     const hasFindings = treeIssues.length > 0;
+    // The rail also holds the Kody Runtime card; without findings or the card
+    // it is dropped.
+    const showRightRail = hasFindings;
 
     // Orientation + signal hierarchy for the review header: how far the
     // reviewer has gotten, and how many findings actually need attention vs.
@@ -436,8 +521,8 @@ function ReviewLayout({
     // summary bar, file tree, rail). All four derive from treeIssues — the
     // findings actually rendered — so their totals can never disagree.
     // bugs = critical/high, flags = everything else (medium/low), matching the
-    // rail's tier groups. PR-level suggestions aren't shown on this screen, so
-    // they no longer silently inflate the badge.
+    // rail's tier groups. PR-level findings are in treeIssues too, listed in
+    // the rail with no file.
     const bugCount = useMemo(
         () =>
             treeIssues.filter((i) =>
@@ -465,7 +550,9 @@ function ReviewLayout({
               ? `file-${issue.file}`
               : null;
         if (issue.id) setActiveIssueId(issue.id);
-        if (!targetId) return;
+        // A PR-level finding has no anchor in the diff; selecting it unfolds
+        // its text in the rail.
+        if (!targetId || !issue.file) return;
         let tries = 0;
         const tryScroll = () => {
             const el = document.getElementById(targetId);
@@ -579,10 +666,10 @@ function ReviewLayout({
                     <div
                         className={`grid grid-cols-1 gap-5 transition-[grid-template-columns] duration-200 ease-out ${
                             state.sidebarOpen
-                                ? hasFindings
+                                ? showRightRail
                                     ? "lg:grid-cols-[280px_minmax(0,1fr)_300px]"
                                     : "lg:grid-cols-[280px_minmax(0,1fr)]"
-                                : hasFindings
+                                : showRightRail
                                   ? "lg:grid-cols-[40px_minmax(0,1fr)_300px]"
                                   : "lg:grid-cols-[40px_minmax(0,1fr)]"
                         }`}>
@@ -618,8 +705,33 @@ function ReviewLayout({
                                 pr={pr}
                                 suggestionCount={findingsTotal}
                                 activeTab={activeTab}
-                                onTabChange={setActiveTab}
-                                tabs={WEB_TABS}
+                                onTabChange={(tab) => {
+                                    if (
+                                        tab === "review" ||
+                                        tab === "commits" ||
+                                        tab === "runtime"
+                                    )
+                                        void setActiveTab(tab);
+                                }}
+                                tabs={tabs}
+                                runtimeRegressions={
+                                    prRuntime
+                                        ? mainRunOf(prRuntime)?.regressions
+                                        : undefined
+                                }
+                            />
+
+                            <BusinessLogicCard
+                                repositoryId={repositoryId}
+                                prNumber={prNumber}
+                            />
+
+                            <DecisionCard
+                                repositoryId={repositoryId}
+                                prNumber={prNumber}
+                                repositoryName={repositoryName
+                                    ?.split("/")
+                                    .pop()}
                             />
 
                             {activeTab === "review" && (
@@ -650,18 +762,40 @@ function ReviewLayout({
                                 </ErrorBoundary>
                             )}
 
-                            {activeTab === "commits" && (
-                                <CommitsList commits={commits} />
+                            {activeTab === "commits" &&
+                                (patchesLoading ? (
+                                    <p role="status">Loading commits…</p>
+                                ) : commitsUnavailable ? (
+                                    <p role="status">
+                                        Commit history is unavailable.
+                                    </p>
+                                ) : (
+                                    <CommitsList commits={commits} />
+                                ))}
+
+                            {activeTab === "runtime" && (
+                                <ErrorBoundary FallbackComponent={PanelError}>
+                                    <PrRuntimeTab
+                                        repositoryId={repositoryId}
+                                        prNumber={prNumber}
+                                        patchFiles={patchFiles}
+                                        selectedRunId={
+                                            searchParams.get("run") ?? undefined
+                                        }
+                                        latestRunId={latestRuntimeRunId}
+                                    />
+                                </ErrorBoundary>
                             )}
                         </div>
 
                         {/* RIGHT — issues + PR metadata. Reserved only when
                             there are findings to show; otherwise the column is
                             dropped so the diff expands to fill the width. */}
-                        {hasFindings && (
+                        {showRightRail && (
                             <aside className={stickyAside}>
                                 <ErrorBoundary FallbackComponent={PanelError}>
                                     <RightSidebar
+                                        top={null}
                                         pr={pr}
                                         issues={treeIssues}
                                         isCompleted

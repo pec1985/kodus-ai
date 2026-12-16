@@ -29,6 +29,7 @@ import {
     extractJsonFromText,
     normalizeEnvelope,
     readOutput,
+    endedOnItsOwn,
     repairAndValidate,
     salvageStructuredError,
 } from '@libs/llm/structured-output-repair';
@@ -53,11 +54,11 @@ import {
     isJsonSchemaUnsupportedError,
     type ByokModelOptions,
 } from '@libs/llm/byok-to-vercel';
-import { resolveModelConfig } from '@libs/llm/model-invocation';
 import {
-    declaredEnvModel,
-    resolveEnvProvider,
-} from '@libs/llm/managed-slot';
+    declaredAnswerTokens,
+    resolveModelConfig,
+} from '@libs/llm/model-invocation';
+import { declaredEnvModel, resolveEnvProvider } from '@libs/llm/managed-slot';
 import { agentModelIdentity } from '@libs/llm/model-identity';
 import {
     tracedGenerateText,
@@ -76,17 +77,69 @@ import {
     isAbortOrHardTimeout,
     LlmErrorCategory,
     markRetriesExhausted,
+    retriesWereExhausted,
 } from '@libs/llm/error-classifier';
 import {
     RATE_LIMIT_RETRY_DELAY_MS,
+    RATE_LIMIT_WINDOW_BUDGET_MS,
     RETRYABLE_CATEGORY,
     jitteredBackoffMs,
     sleep,
 } from '@libs/llm/retry-policy';
+import {
+    newWindowBudget,
+    rateLimitKey,
+    reportRateLimitOnlyIfFinal,
+    retryThroughNamedWindows,
+    waitRateLimitWindow,
+} from '@libs/llm/rate-limit-window';
 import { getLlmObservability } from '@libs/llm/llm-observability';
 import { abortedInFlightAttrs } from '@libs/llm/aborted-in-flight';
+import {
+    applyOneShotCache,
+    resolvePrefixCacheHint,
+    type OneShotPromptCache,
+} from '@libs/llm/one-shot-cache';
 
 const logger = createLogger('StructuredReviewCall');
+
+const AUTO_CACHE_LOG_INTERVAL_MS = 60 * 60 * 1000;
+const autoCacheLoggedAt = new Map<string, number>();
+/** Caller attrs that identify where a call came from; nothing free-form. */
+const AUTO_CACHE_LOG_ATTRS = [
+    'teamId',
+    'repositoryId',
+    'prNumber',
+    'agentName',
+] as const;
+
+/** A slot whose custom provider options turn on Anthropic's automatic cache
+ *  makes every call write its whole prompt; a call carrying its own marker
+ *  drops it. Logged once an hour per org and run, not once per call. */
+function logAutomaticCacheDropped(
+    runName: string,
+    organizationId: string | undefined,
+    callerContext: Record<string, unknown>,
+) {
+    const key = `${organizationId ?? '-'}:${runName}`;
+    const now = Date.now();
+    const last = autoCacheLoggedAt.get(key);
+    if (last !== undefined && now - last < AUTO_CACHE_LOG_INTERVAL_MS) return;
+    autoCacheLoggedAt.set(key, now);
+    logger.log({
+        message: `[prompt-cache] dropped an automatic cacheControl from the provider options of ${runName}; the call carries its own breakpoint`,
+        context: 'runReviewCall',
+        metadata: {
+            ...Object.fromEntries(
+                AUTO_CACHE_LOG_ATTRS.filter(
+                    (k) => callerContext[k] !== undefined,
+                ).map((k) => [k, callerContext[k]]),
+            ),
+            runName,
+            organizationId,
+        },
+    });
+}
 
 /** Fields shared by every review call (structured or plain-text). `byokConfig`
  *  is the bare resolved slot; `buildModelFromSlot`/`getModelName` take it directly. */
@@ -144,6 +197,14 @@ export interface BaseReviewCallParams {
      *  a bare `[]` for "no violations" at scale (#1786 / prod audit 2026-09) —
      *  turning a shard error (and a false "rules not applied") into a clean pass. */
     recoverEnvelopeShape?: boolean;
+    /** What this call shares with sibling calls issued around the same time
+     *  (one-shot-cache.ts). Marked with the provider's cache marker when it
+     *  takes one; absent → the request is sent exactly as before. */
+    promptCache?: OneShotPromptCache;
+    /** Cancels the call: each request, and the rate-limit windows it waits
+     *  between them. Without one the call waits at most 180 s of windows,
+     *  since nothing can stop it once its review is abandoned. */
+    signal?: AbortSignal;
 }
 
 export interface StructuredReviewCallParams<
@@ -235,6 +296,39 @@ function askProviderModule<T>(
         });
         return fallback;
     }
+}
+
+/**
+ * The answer a structured call on this slot declares, for the window to hold:
+ * the slot's own `maxOutputTokens` (else what the provider is sent with none),
+ * with reasoning resolved as this executor does it (`none` by default, off
+ * under a `suppress-thinking` plan). `LLM.run` re-sends the call to the
+ * fallback, so the larger of the two. Undefined when neither declares one.
+ */
+export async function structuredCallAnswerTokens(
+    slot: NormalizedModel | undefined,
+): Promise<number | undefined> {
+    const declaredBy = (model: NormalizedModel | undefined) =>
+        declaredAnswerTokens(
+            model,
+            model?.maxOutputTokens && model.maxOutputTokens > 0
+                ? model.maxOutputTokens
+                : undefined,
+            {
+                reasoningEffortDefault: 'none',
+                suppressReasoning:
+                    resolveStructuredPlan(model) === 'suppress-thinking',
+            },
+        );
+    const answers = (
+        await Promise.all([
+            declaredBy(slot),
+            ...(slot?.fallback
+                ? [declaredBy(slot.fallback as NormalizedModel)]
+                : []),
+        ])
+    ).filter((tokens): tokens is number => tokens !== undefined);
+    return answers.length ? Math.max(...answers) : undefined;
 }
 
 /**
@@ -344,7 +438,16 @@ export function withJsonUserHint(user: string): string {
     return `${user}\n\nRespond with the JSON object only.`;
 }
 
-async function runReviewCall<T>(
+/** A 429 the call recovered from is not an error to report to the org; the
+ *  last one is, when the call gives up on it. */
+function runReviewCall<T>(
+    params: BaseReviewCallParams,
+    mode: ReviewCallMode<T>,
+): Promise<T> {
+    return reportRateLimitOnlyIfFinal(() => runReviewCallOnce(params, mode));
+}
+
+async function runReviewCallOnce<T>(
     params: BaseReviewCallParams,
     mode: ReviewCallMode<T>,
 ): Promise<T> {
@@ -363,6 +466,8 @@ async function runReviewCall<T>(
         maxOutputTokens: maxOutputTokensOverride,
         providerOptions: providerOptionsOverride,
         suppressReasoning: callerSuppressReasoning,
+        promptCache,
+        signal: callSignal,
     } = params;
 
     const mainSlot = byokConfig;
@@ -397,7 +502,8 @@ async function runReviewCall<T>(
     // on forced tool_choice + thinking), or the caller asked because the work
     // itself does not benefit from reasoning.
     const suppressReasoning =
-        structuredPlan === 'suppress-thinking' || callerSuppressReasoning === true;
+        structuredPlan === 'suppress-thinking' ||
+        callerSuppressReasoning === true;
 
     const buildInvocation = (structuredOutputs: boolean) =>
         resolveModelConfig(mainSlot, {
@@ -477,7 +583,16 @@ async function runReviewCall<T>(
         ...(organizationId ? { organizationId } : {}),
     };
 
-    const call = (
+    // Resolved once: every attempt below runs the same model.
+    const cacheHint = promptCache
+        ? resolvePrefixCacheHint({
+              provider: mainSlot?.provider as string | undefined,
+              model: mainSlot?.model ?? mainModelName,
+              baseURL: mainSlot?.baseURL,
+          })
+        : undefined;
+
+    const request = (
         model: LanguageModel,
         modelName: string,
         systemOverride?: string,
@@ -495,12 +610,37 @@ async function runReviewCall<T>(
         // Cap hung provider calls at `timeoutMs` (default 10min) instead of the
         // 30min agent-level fallback; also feeds the BYOK limiter cancellation.
         // Kept here so a span can tell an abort from any other failure (#2389).
-        const signal = timeoutSignal(timeoutMs ?? LLM_CALL_TIMEOUT_MS);
+        const ownTimeout = timeoutSignal(timeoutMs ?? LLM_CALL_TIMEOUT_MS);
+        const signal =
+            callSignal && ownTimeout
+                ? AbortSignal.any([ownTimeout, callSignal])
+                : (callSignal ?? ownTimeout);
+        const cached = applyOneShotCache({
+            system: systemOverride ?? system,
+            prompt: override?.prompt ?? user,
+            cache: promptCache,
+            hint: cacheHint,
+            providerOptions: providerOptionsOverride ?? providerOptions,
+        });
+        if (cached.droppedAutoCache) {
+            logAutomaticCacheDropped(runName, organizationId, attrs ?? {});
+        }
+        const cacheAttrs = {
+            ...(cached.marked.length
+                ? { promptCacheMarked: cached.marked.join(',') }
+                : {}),
+            ...(cached.userBreakpoints
+                ? { promptCacheUserBreakpoints: cached.userBreakpoints }
+                : {}),
+            ...(cached.skipped ? { promptCacheSkipped: cached.skipped } : {}),
+            ...(cached.droppedAutoCache
+                ? { promptCacheAutoDropped: true }
+                : {}),
+        };
         const exec = () =>
             tracedGenerateText({
                 model: model as any,
-                system: systemOverride ?? system,
-                prompt: override?.prompt ?? user,
+                ...cached.args,
                 // Output mode: structured spreads `output: Output.object`, text
                 // spreads nothing (plain generateText → r.text).
                 ...(override?.outputArgs ?? mode.outputArgs),
@@ -518,7 +658,8 @@ async function runReviewCall<T>(
                 // Provider-specific reasoning/thinking + OpenRouter routing (the
                 // other SDK channel; empty when the slot sets none). A caller
                 // override (e.g. Gemini thinking off) replaces the slot-derived one.
-                providerOptions: providerOptionsOverride ?? providerOptions,
+                // A cache marker may add its request-level options here.
+                providerOptions: cached.providerOptions,
                 // Pin the AI SDK's OWN retry to 0 (ai@7 defaults to 2) so it can't
                 // stack under the app-level D-00c re-issue and the wrapper catch.
                 maxRetries: 0,
@@ -554,9 +695,7 @@ async function runReviewCall<T>(
                   // Every review call builds its SDK telemetry (falling back
                   // to the org id), so every one is traced.
                   traced: true,
-                  attrs: extraAttrs
-                      ? { ...spanAttrs, ...extraAttrs }
-                      : spanAttrs,
+                  attrs: { ...spanAttrs, ...(extraAttrs ?? {}), ...cacheAttrs },
                   exec,
                   // The one request was out when the deadline aborted it: its
                   // input is the known gap, never billed (#2389).
@@ -582,6 +721,75 @@ async function runReviewCall<T>(
         );
     };
 
+    // Every request this call sends (the first, a re-ask, a reroute, a
+    // re-issue) waits each window a per-minute 429 names, up to 180 s of
+    // windows for the whole call (#2130). Calls sharing one limit are
+    // admitted a window or two later; a request that met the 429 and gave up
+    // dropped a review's Kody Rules (QA of #2700) or a re-ask (QA of #2803,
+    // S8b). The wait happens between requests, outside each request's own
+    // timeout. A slot in its cooldown hands the 429 to the fallback at once
+    // when there is one (the fallback is its own slot); with none, the call
+    // waits: the limiter holds it until the cooldown ends.
+    // Waiting its turn in a busy queue (up to 15 minutes of windows) needs a
+    // way to stop: a call with no signal, or with a fallback to move to,
+    // keeps the 180 s budget.
+    const hasFallback = !!(mainSlot as { fallback?: unknown } | undefined)
+        ?.fallback;
+    const windowBudget = newWindowBudget(
+        rateLimitKey(mainSlot, organizationId),
+        callSignal && !hasFallback ? undefined : RATE_LIMIT_WINDOW_BUDGET_MS,
+    );
+    const slotInCooldown = () =>
+        !!getLimiterForSlot({
+            slot: mainSlot,
+            organizationId,
+        })?.isInCooldown();
+    const handToFallback = () => hasFallback && slotInCooldown();
+    const call = (...args: Parameters<typeof request>): Promise<T> =>
+        retryThroughNamedWindows(() => request(...args), {
+            provider: mainSlot?.provider,
+            budget: windowBudget,
+            mayWait: () => !handToFallback(),
+            signal: callSignal,
+        });
+
+    // A 429 that reaches here either spent the call's window budget (it is
+    // marked exhausted and goes to the fallback) or named no window. The
+    // latter gets one re-issue after a 2-4 s wait, never an instant re-fire,
+    // unless the call already waited a window: a second 429 means the limit
+    // is not a passing burst (a spent plan window answers 429 for hours), so
+    // it is marked exhausted and the model failover moves the call to the
+    // org's fallback. A re-issue that meets a named window waits it like any
+    // request (`call`).
+    const reissueAfterRateLimit = async (
+        err: unknown,
+        reissue: () => Promise<T>,
+    ): Promise<T> => {
+        if (
+            retriesWereExhausted(err) ||
+            windowBudget.reissues > 0 ||
+            handToFallback()
+        ) {
+            throw markRetriesExhausted(err);
+        }
+        await waitRateLimitWindow(
+            jitteredBackoffMs(1, RATE_LIMIT_RETRY_DELAY_MS),
+            callSignal,
+            err,
+        );
+        try {
+            return await reissue();
+        } catch (retryErr) {
+            if (
+                classifyLLMError(retryErr).category ===
+                LlmErrorCategory.RATE_LIMIT
+            ) {
+                throw markRetriesExhausted(retryErr);
+            }
+            throw retryErr;
+        }
+    };
+
     // ONE re-issue in json_object mode with the schema written INTO the prompt —
     // the shared recovery for both "provider rejected json_schema" and "model
     // returned an unparseable/mismatched object". json_object does NOT send the
@@ -597,35 +805,6 @@ async function runReviewCall<T>(
     // call after a parse failure (the same prompt formats differently on a
     // non-zero temperature), but it is a retry, not a recovery: the SCHEMA-
     // rejection branch below no longer routes here for them.
-    // A 429 gets one re-issue after a longer wait, never an instant re-fire.
-    // A second 429 means the limit is not a passing burst (a spent plan window
-    // answers 429 for hours), so it is marked exhausted and the model failover
-    // moves the call to the org's fallback. A slot in cooldown is never
-    // re-issued into; its 429 is marked at once, the fallback is its own slot.
-    const slotInCooldown = () =>
-        !!getLimiterForSlot({
-            slot: mainSlot,
-            organizationId,
-        })?.isInCooldown();
-    const reissueAfterRateLimit = async (
-        err: unknown,
-        reissue: () => Promise<T>,
-    ): Promise<T> => {
-        if (slotInCooldown()) throw markRetriesExhausted(err);
-        await sleep(jitteredBackoffMs(1, RATE_LIMIT_RETRY_DELAY_MS));
-        try {
-            return await reissue();
-        } catch (retryErr) {
-            if (
-                classifyLLMError(retryErr).category ===
-                LlmErrorCategory.RATE_LIMIT
-            ) {
-                throw markRetriesExhausted(retryErr);
-            }
-            throw retryErr;
-        }
-    };
-
     const reissueDowngraded = async (reason: string): Promise<T> => {
         const downgraded = buildInvocation(false);
         const downgradedSystem = withJsonContract(system, mode.schemaForPrompt);
@@ -644,6 +823,8 @@ async function runReviewCall<T>(
             const repaired = await salvageStructuredError<T>(
                 err,
                 mode.validatingSchema,
+                // Already the re-ask: nothing follows it.
+                { lastChance: true },
             );
             if (repaired !== undefined) {
                 logger.warn({
@@ -673,23 +854,38 @@ async function runReviewCall<T>(
     if (structuredPlan === 'reroute-json') {
         const inv = buildInvocation(false);
         const reroutedSystem = withJsonContract(system, mode.schemaForPrompt);
-        const reroute = () =>
+        const noValidObject = new WeakSet<Error>();
+        const reroute = (recovery?: string) =>
             call(
                 inv.model,
                 inv.modelName,
                 reroutedSystem,
-                { structuredReroute: 'thinking-forced-tool_choice' },
+                {
+                    structuredReroute: 'thinking-forced-tool_choice',
+                    ...(recovery ? { structuredRecovery: recovery } : {}),
+                },
                 {
                     outputArgs: {}, // plain generateText — no Output.object, no tool_choice
+                    ...(recovery ? { prompt: withJsonUserHint(user) } : {}),
                     extract: async (r: any) => {
+                        const ended = endedOnItsOwn(r?.finishReason);
                         const value = await repairAndValidate<T>(
                             mode.validatingSchema,
                             (r?.text ?? '') as string,
+                            // The re-ask is the last request this path makes.
+                            { lastChance: !!recovery && ended },
                         );
                         if (value === undefined) {
-                            throw new Error(
+                            const e = new Error(
                                 `[structured-output] reroute-json produced no valid object for ${runName}`,
                             );
+                            // A reply cut off by the token limit, a filter or
+                            // an unnamed upstream stop re-asks into the same
+                            // wall: thrown as is, like the text path.
+                            if (ended) {
+                                noValidObject.add(e);
+                            }
+                            throw e;
                         }
                         return value;
                     },
@@ -698,7 +894,25 @@ async function runReviewCall<T>(
         try {
             return await reroute();
         } catch (err) {
-            // Single-shot otherwise; only a 429 earns the re-issue.
+            // No valid object is repairAndValidate's "re-ask" (a reply cut off
+            // after a quoted code block, or valid objects on both sides of one):
+            // the same one re-ask the text path gives a schema mismatch, through
+            // the reroute itself, since Output.object is what this model rejects.
+            if (err instanceof Error && noValidObject.has(err)) {
+                try {
+                    return await reroute('reroute-no-valid-object');
+                } catch (again) {
+                    // Already the second request: a 429 here goes to the fallback.
+                    if (
+                        classifyLLMError(again).category ===
+                        LlmErrorCategory.RATE_LIMIT
+                    ) {
+                        throw markRetriesExhausted(again);
+                    }
+                    throw again;
+                }
+            }
+            // Otherwise only a 429 earns the re-issue.
             if (
                 classifyLLMError(err).category !== LlmErrorCategory.RATE_LIMIT
             ) {
@@ -812,9 +1026,14 @@ async function runReviewCall<T>(
                 mode.validatingSchema != null &&
                 haveBadValue
             ) {
-                const shaped = normalizeEnvelope(badValue, mode.envelopeKey, [], {
-                    liftEmptyArray: true,
-                });
+                const shaped = normalizeEnvelope(
+                    badValue,
+                    mode.envelopeKey,
+                    [],
+                    {
+                        liftEmptyArray: true,
+                    },
+                );
                 if (shaped !== badValue) {
                     const wireSchema = asSchema(mode.validatingSchema as any);
                     const check =
@@ -883,7 +1102,7 @@ async function runReviewCall<T>(
         // still propagates, and a 429 on it goes to the fallback like the
         // other re-issues' do.
         if (category === RETRYABLE_CATEGORY) {
-            await sleep(jitteredBackoffMs(1));
+            await sleep(jitteredBackoffMs(1), callSignal);
             try {
                 return await call(mainModel, mainModelName, mainSystem);
             } catch (retryErr) {
@@ -943,7 +1162,8 @@ export async function runStructuredReviewCall<S extends z.ZodType | Schema>(
     // envelope-key derivation below.
     const jsonForm =
         wireSchema && typeof wireSchema === 'object'
-            ? ((wireSchema as { jsonSchema?: unknown }).jsonSchema ?? wireSchema)
+            ? ((wireSchema as { jsonSchema?: unknown }).jsonSchema ??
+              wireSchema)
             : undefined;
 
     // Stringify the wire JSON schema so the json_object fallback can put the
@@ -963,8 +1183,7 @@ export async function runStructuredReviewCall<S extends z.ZodType | Schema>(
     // re-ask still runs).
     let envelopeKey: string | undefined;
     const jf = jsonForm as
-        | { required?: unknown; properties?: unknown }
-        | undefined;
+        { required?: unknown; properties?: unknown } | undefined;
     if (jf && typeof jf === 'object') {
         const required = Array.isArray(jf.required) ? jf.required : [];
         if (typeof required[0] === 'string') {

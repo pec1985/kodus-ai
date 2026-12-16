@@ -1,4 +1,5 @@
 import { createLogger } from '@libs/core/log/logger';
+import { reviewCommandAccess } from '@libs/platform/application/services/commenter-access';
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
@@ -15,13 +16,18 @@ import { EnqueueImplementationCheckUseCase } from '@libs/code-review/application
 import {
     isForceReviewCommand,
     isKodyMentionNonReview,
+    isRuntimeAllCommand,
+    isRuntimeCommand,
     isReviewCommand,
     parseReviewDirective,
     requestedReviewModeOf,
-    parseCustomAgentCommand
+    parseCustomAgentCommand,
 } from '@libs/common/utils/codeManagement/codeCommentMarkers';
 import { isNewThreadReply } from '@libs/common/utils/codeManagement/threadReply';
-import { getMappedPlatform } from '@libs/common/utils/webhooks';
+import {
+    bitbucketWebhookSource,
+    getMappedPlatform,
+} from '@libs/common/utils/webhooks';
 import { PlatformType } from '@libs/core/domain/enums/platform-type.enum';
 import { PullRequestClosedEvent } from '@libs/core/domain/events/pull-request-closed.event';
 import { EnqueueCodeReviewJobUseCase } from '@libs/core/workflow/application/use-cases/enqueue-code-review-job.use-case';
@@ -42,6 +48,62 @@ import {
     PULL_REQUESTS_SERVICE_TOKEN,
 } from '@libs/platformData/domain/pullRequests/contracts/pullRequests.service.contracts';
 import { CodeManagementService } from '../../adapters/services/codeManagement.service';
+import { isKodyAuthoredBody } from '@libs/common/utils/kody-identifiers';
+import {
+    RUNTIME_PULL_REQUEST_GATE_TOKEN,
+    type RuntimePullRequestGate,
+} from '@libs/runtime-publish/domain/pull-request-observation-gate';
+import {
+    RuntimeWebhookEvents,
+    type RuntimePullRequestEvent,
+} from '../runtime-webhook-events';
+
+/** The Runtime event of a pull request webhook (Cloud and Data Center); undefined when it is none. */
+const RUNTIME_PR_EVENTS: Record<string, RuntimePullRequestEvent> = {
+    'pullrequest:created': 'opened',
+    'pullrequest:updated': 'synchronize',
+    'pullrequest:fulfilled': 'closed',
+    'pullrequest:rejected': 'closed',
+    'pr:opened': 'opened',
+    'pr:from_ref_updated': 'synchronize',
+    'pr:merged': 'closed',
+    'pr:declined': 'closed',
+};
+
+/** The Runtime's facts of a Bitbucket pull request (Cloud `pullrequest`, Data Center `pullRequest` normalized to it). */
+export function bitbucketRuntimePullRequestFacts(payload: any): {
+    headSha?: string;
+    draft?: boolean;
+    author?: { login?: string; isBot: boolean };
+} {
+    const pr = payload?.pullrequest;
+    if (payload?.isDataCenterEvent) {
+        const user = pr?.author?.user;
+        return {
+            headSha: pr?.fromRef?.latestCommit,
+            ...(typeof pr?.draft === 'boolean' ? { draft: pr.draft } : {}),
+            ...(user ? { author: { login: user.name ?? user.slug, isBot: user.type === 'SERVICE' } } : {}),
+        };
+    }
+    const author = pr?.author;
+    return {
+        // Cloud abbreviates it (12 chars): the recorder then omits it and the trigger reads the head back.
+        headSha: pr?.source?.commit?.hash,
+        ...(typeof pr?.draft === 'boolean' ? { draft: pr.draft } : {}),
+        ...(author ? { author: { login: author.account_id ?? author.nickname, isBot: author.type === 'app_user' } } : {}),
+    };
+}
+
+/**
+ * The commit a merge produced. On Data Center `toRef.latestCommit` is the
+ * target tip before the merge, which a graph build can already contain while
+ * missing the merge itself, so it must not stand in for the merge commit.
+ */
+export function bitbucketMergeCommitSha(payload: any): string | undefined {
+    return payload?.isDataCenterEvent
+        ? payload?.pullrequest?.properties?.mergeCommit?.id
+        : payload?.pullrequest?.merge_commit?.hash;
+}
 
 /**
  * Handler for Bitbucket webhook events.
@@ -65,6 +127,11 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
         private readonly outboxRepository: IOutboxMessageRepository,
         @Optional()
         private readonly enqueueAstGraphUpdateOnMergedUseCase?: EnqueueAstGraphUpdateOnMergedUseCase,
+        // Provided only where Kody Runtime is on (RuntimePullRequestGateModule);
+        // without it nothing is written for the Runtime.
+        @Optional()
+        @Inject(RUNTIME_PULL_REQUEST_GATE_TOKEN)
+        private readonly runtimeGate?: RuntimePullRequestGate,
     ) {}
 
     /**
@@ -75,7 +142,7 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
     public canHandle(params: IWebhookEventParams): boolean {
         return (
             params.platformType === PlatformType.BITBUCKET &&
-            [
+            ([
                 // cloud events
                 'pullrequest:created',
                 'pullrequest:updated',
@@ -90,7 +157,11 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
                 'pr:comment:added',
                 'pr:merged',
                 'pr:declined',
-            ].includes(params.event)
+            ].includes(params.event) ||
+                // Only the Runtime reads these: new commits on a Data Center
+                // PR, and pushes (the default branch's environment setup).
+                (!!this.runtimeGate &&
+                    ['pr:from_ref_updated', 'repo:push', 'repo:refs_changed'].includes(params.event)))
         );
     }
 
@@ -115,6 +186,13 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
             case 'pullrequest:rejected':
             case 'pr:declined':
                 await this.handlePullRequest(params);
+                break;
+            case 'pr:from_ref_updated':
+                await this.recordDataCenterSourceUpdateForRuntime(params);
+                break;
+            case 'repo:push':
+            case 'repo:refs_changed':
+                await this.recordDefaultBranchPushForRuntime(params);
                 break;
             default:
                 this.logger.warn({
@@ -172,6 +250,7 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
         const context = await this.webhookContextService.getContext(
             PlatformType.BITBUCKET,
             String(repository.id),
+            bitbucketWebhookSource(payload),
         );
 
         // If no active automation found, complete the webhook processing immediately
@@ -188,12 +267,22 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
             return;
         }
 
+        await this.recordPullRequestEventForRuntime(
+            params,
+            context.organizationAndTeamData,
+            repository,
+            prId,
+        );
+
         try {
             // Check if we should trigger code review based on the PR event
             const shouldTrigger = await this.shouldTriggerCodeReview(params);
 
             if (shouldTrigger) {
-                await this.savePullRequestUseCase.execute(params);
+                await this.savePullRequestUseCase.execute({
+                    ...params,
+                    organizationAndTeamData: context?.organizationAndTeamData,
+                });
 
                 const action =
                     mappedPlatform?.mapAction({ payload, event }) ?? event;
@@ -304,30 +393,39 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
                 }
             } else {
                 // For events that don't trigger code review, just save the state
-                const pullRequest =
-                    await this.savePullRequestUseCase.execute(params);
+                const pullRequest = await this.savePullRequestUseCase.execute({
+                    ...params,
+                    organizationAndTeamData: context?.organizationAndTeamData,
+                });
 
                 if (pullRequest && pullRequest.status === 'closed') {
-                    this.generateIssuesFromPrClosedUseCase.execute(params);
+                    this.generateIssuesFromPrClosedUseCase.execute({
+                        ...params,
+                        organizationAndTeamData:
+                            context?.organizationAndTeamData,
+                    });
 
                     // Durable sandbox invalidation via outbox (SBX-05).
                     const prKey = `${context.organizationAndTeamData.organizationId}:${repository.id}:${payload?.pullrequest?.id}`;
-                    await this.outboxRepository.create({
-                        jobId: undefined,
-                        exchange: 'sandbox.events',
-                        routingKey: SANDBOX_INVALIDATE_ROUTING_KEY,
-                        payload: {
-                            prKey,
-                            reason: 'pr_closed',
-                        } satisfies SandboxInvalidatePayload,
-                    }).catch((err) => {
-                        this.logger.warn({
-                            message: '[SBX-05] Failed to write sandbox invalidation outbox message',
-                            context: BitbucketPullRequestHandler.name,
-                            error: err instanceof Error ? err : undefined,
-                            metadata: { prKey },
+                    await this.outboxRepository
+                        .create({
+                            jobId: undefined,
+                            exchange: 'sandbox.events',
+                            routingKey: SANDBOX_INVALIDATE_ROUTING_KEY,
+                            payload: {
+                                prKey,
+                                reason: 'pr_closed',
+                            } satisfies SandboxInvalidatePayload,
+                        })
+                        .catch((err) => {
+                            this.logger.warn({
+                                message:
+                                    '[SBX-05] Failed to write sandbox invalidation outbox message',
+                                context: BitbucketPullRequestHandler.name,
+                                error: err instanceof Error ? err : undefined,
+                                metadata: { prKey },
+                            });
                         });
-                    });
 
                     // TODO(SBX-05): Bitbucket 'pullrequest:updated' events do not distinguish
                     // force-push from regular push — no force-push outbox write is added here.
@@ -382,11 +480,9 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
                                             repoName: repository.name,
                                             platform: PlatformType.BITBUCKET,
                                             baseBranch: baseRef,
-                                            newSha: isDataCenterEvent
-                                                ? payload?.pullrequest?.toRef
-                                                      ?.latestCommit
-                                                : payload?.pullrequest
-                                                      ?.merge_commit?.hash,
+                                            newSha: bitbucketMergeCommitSha(
+                                                payload,
+                                            ),
                                             organizationAndTeamData:
                                                 context.organizationAndTeamData,
                                         })
@@ -495,6 +591,7 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
         const context = await this.webhookContextService.getContext(
             PlatformType.BITBUCKET,
             String(repository.id),
+            bitbucketWebhookSource(payload),
         );
 
         try {
@@ -516,12 +613,53 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
                 return;
             }
 
+            // `@kody runtime` goes to the Runtime trigger, not to a review or
+            // the chat, on a repository in a Runtime environment. Each comment
+            // webhook is a new comment (edits are other events); a bot's or
+            // Kody's own comment never asks.
+            const runtimeCtx = isRuntimeCommand(comment.body)
+                ? await this.runtime.commandContext(
+                      String(repository.id ?? ''),
+                      bitbucketWebhookSource(payload),
+                  )
+                : undefined;
+            if (runtimeCtx) {
+                const commenter = isDataCenterEvent
+                    ? payload?.comment?.author
+                    : payload?.actor;
+                const isBot = isDataCenterEvent
+                    ? commenter?.type === 'SERVICE'
+                    : commenter?.type === 'app_user';
+                if (commenter && !isBot && !isKodyAuthoredBody(comment.body)) {
+                    await this.runtime.recordPullRequestEvent({
+                        organizationAndTeamData: runtimeCtx,
+                        repository: {
+                            id: String(repository.id),
+                            name: repository.name,
+                            ...(mappedRepo?.fullName ? { fullName: mappedRepo.fullName } : {}),
+                        },
+                        prNumber: Number(prId),
+                        event: 'comment',
+                        ...bitbucketRuntimePullRequestFacts(payload),
+                        commenter: isDataCenterEvent
+                            ? { id: commenter.id?.toString(), login: commenter.name ?? commenter.slug }
+                            : {
+                                  id: commenter.uuid?.replace(/[{}]/g, ''),
+                                  login: commenter.account_id ?? commenter.nickname,
+                              },
+                        commentId: payload?.comment?.id,
+                        ...(isRuntimeAllCommand(comment.body) ? { flows: true as const } : {}),
+                        correlationId: params.correlationId,
+                    });
+                }
+                return;
+            }
+
             // `@kody -v <agent>` reviews the PR again with that custom agent only.
 
             const customAgentSlug = parseCustomAgentCommand(comment.body);
 
             const isStartCommand =
-
                 isReviewCommand(comment.body) || !!customAgentSlug;
             const isForceCommand = isForceReviewCommand(comment.body);
 
@@ -544,13 +682,22 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
 
                 const updatedParams = {
                     ...params,
+                    organizationAndTeamData: context?.organizationAndTeamData,
                     payload: {
                         ...payload,
                         action: 'synchronize',
                         origin: isForceCommand ? 'command-force' : 'command',
                         triggerCommentId: comment?.id,
                         reviewDirective: parseReviewDirective(comment.body),
-                        requestedReviewMode: requestedReviewModeOf(comment.body),
+                        requestedReviewMode: requestedReviewModeOf(
+                            comment.body,
+                        ),
+                        requestedReviewModeAccess: await reviewCommandAccess(
+                            this.codeManagement,
+                            params,
+                            context?.organizationAndTeamData,
+                            requestedReviewModeOf(comment.body),
+                        ),
                         onlyCustomAgent: customAgentSlug,
                     },
                 };
@@ -626,6 +773,7 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
         const context = await this.webhookContextService.getContext(
             platformType,
             repoId,
+            bitbucketWebhookSource(payload),
         );
 
         const organizationAndTeamData = context?.organizationAndTeamData;
@@ -743,5 +891,106 @@ export class BitbucketPullRequestHandler implements IWebhookEventHandler {
         }
 
         return true;
+    }
+    /** The Runtime's outbox writes (runtime-webhook-events.ts), shared by every platform's handler. */
+    private get runtime(): RuntimeWebhookEvents {
+        this.runtimeEvents ??= new RuntimeWebhookEvents({
+            gate: this.runtimeGate,
+            outbox: this.outboxRepository,
+            context: this.webhookContextService,
+            platform: PlatformType.BITBUCKET,
+        });
+        return this.runtimeEvents;
+    }
+
+    private runtimeEvents?: RuntimeWebhookEvents;
+
+    private async recordPullRequestEventForRuntime(
+        params: IWebhookEventParams,
+        organizationAndTeamData: { organizationId?: string; teamId?: string },
+        repository: { id?: string; name?: string; fullName?: string },
+        prId: unknown,
+    ): Promise<void> {
+        const event = RUNTIME_PR_EVENTS[params.event];
+        if (!this.runtime.enabled || !event || !repository?.id) return;
+        await this.runtime.recordPullRequestEvent({
+            organizationAndTeamData,
+            repository: {
+                id: String(repository.id),
+                name: repository.name,
+                ...(repository.fullName ? { fullName: repository.fullName } : {}),
+            },
+            prNumber: Number(prId),
+            event,
+            ...bitbucketRuntimePullRequestFacts(params.payload),
+            correlationId: params.correlationId,
+        });
+    }
+
+    /** Data Center `pr:from_ref_updated`: new commits on the PR's source branch (the Runtime's synchronize). */
+    private async recordDataCenterSourceUpdateForRuntime(params: IWebhookEventParams): Promise<void> {
+        if (!this.runtime.enabled) return;
+        const mapped = getMappedPlatform(PlatformType.BITBUCKET);
+        const repo = mapped?.mapRepository({ payload: params.payload });
+        const prId = mapped?.mapPullRequest({ payload: params.payload })?.number;
+        if (!repo?.id || !prId) return;
+        const context = await this.webhookContextService.getContext(
+            PlatformType.BITBUCKET,
+            String(repo.id),
+            bitbucketWebhookSource(params.payload),
+        );
+        if (!context?.organizationAndTeamData) return;
+        await this.recordPullRequestEventForRuntime(params, context.organizationAndTeamData, repo, prId);
+    }
+
+    /**
+     * A push to the repository's default branch (Cloud `repo:push`, Data
+     * Center `repo:refs_changed`). Neither payload names the default branch,
+     * so it is read from the API, and only for a repository in a Runtime
+     * environment.
+     */
+    private async recordDefaultBranchPushForRuntime(params: IWebhookEventParams): Promise<void> {
+        if (!this.runtime.enabled) return;
+        const { payload } = params;
+        const dataCenter = params.event === 'repo:refs_changed';
+        const repo = payload?.repository;
+        const repositoryId = dataCenter ? repo?.id?.toString() : repo?.uuid?.replace(/[{}]/g, '');
+        if (!repositoryId || !repo?.name) return;
+        const source = dataCenter
+            ? { dataCenterRepository: { projectKey: repo?.project?.key, slug: repo?.slug, name: repo?.name } }
+            : undefined;
+        const pushed: { branch: string; headSha: string }[] = dataCenter
+            ? (payload?.changes ?? [])
+                  .filter((c: any) => c?.ref?.type === 'BRANCH' && c?.type !== 'DELETE')
+                  .map((c: any) => ({ branch: c.ref.displayId, headSha: c.toHash }))
+            : (payload?.push?.changes ?? [])
+                  .filter((c: any) => c?.new?.type === 'branch')
+                  .map((c: any) => ({ branch: c.new.name, headSha: c.new.target?.hash }));
+        const candidates = pushed.filter((p) => typeof p.branch === 'string' && /^[0-9a-f]{40}$/.test(p.headSha ?? ''));
+        if (!candidates.length) return;
+        const ctx = await this.runtime.commandContext(repositoryId, source);
+        if (!ctx?.teamId) return;
+        const defaultBranch = await this.codeManagement
+            .getDefaultBranch({
+                organizationAndTeamData: { organizationId: ctx.organizationId, teamId: ctx.teamId },
+                repository: { id: repositoryId, name: repo.name },
+                // A confirmed branch only: a fallback name would be read as the answer.
+                strict: true,
+            } as any)
+            .catch(() => undefined);
+        const push = candidates.find((p) => !!defaultBranch && p.branch === defaultBranch);
+        if (!push) return;
+        await this.runtime.recordDefaultBranchPush({
+            platform: PlatformType.BITBUCKET,
+            repository: {
+                id: repositoryId,
+                name: repo.name,
+                ...(repo.full_name ? { fullName: repo.full_name } : {}),
+            },
+            branch: push.branch,
+            headSha: push.headSha,
+            correlationId: params.correlationId,
+            source,
+        });
     }
 }

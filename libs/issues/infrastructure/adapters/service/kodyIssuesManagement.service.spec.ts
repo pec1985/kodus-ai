@@ -183,7 +183,7 @@ describe('KodyIssuesManagementService', () => {
     // #2097: a finding the repeat check kept off the PR is stored not sent,
     // with the schema's default implementationStatus; the earlier comment
     // already tracks it, so it never becomes an issue.
-    it.each([PriorityStatus.DISCARDED_BY_REPEAT, PriorityStatus.WITHHELD_BY_REPEAT_CHECK])('leaves a %s suggestion out of the issues', async (priorityStatus) => {
+    it.each([PriorityStatus.DISCARDED_BY_REPEAT, PriorityStatus.DISCARDED_BY_REVERSAL, PriorityStatus.WITHHELD_BY_REPEAT_CHECK])('leaves a %s suggestion out of the issues', async (priorityStatus) => {
         const valid = await (
             service as any
         ).filterValidSuggestionsFromPrByStatus([
@@ -196,6 +196,28 @@ describe('KodyIssuesManagementService', () => {
                         id: 'suggestion-repeat',
                         deliveryStatus: DeliveryStatus.NOT_SENT,
                         priorityStatus,
+                    },
+                ],
+            },
+        ]);
+
+        expect(valid.map((s: { id: string }) => s.id)).toEqual([
+            'suggestion-1',
+        ]);
+    });
+
+    it('leaves the findings of a single-comment agent out of the issues', async () => {
+        const valid = await (
+            service as any
+        ).filterValidSuggestionsFromPrByStatus([
+            {
+                path: 'src/main.ts',
+                suggestions: [
+                    mockSuggestion,
+                    {
+                        ...mockSuggestion,
+                        id: 'single-comment-finding',
+                        singleCommentId: 'pr-level-1',
                     },
                 ],
             },
@@ -479,6 +501,40 @@ describe('KodyIssuesManagementService', () => {
                 organizationId: 'org-uuid',
                 label: 'security',
             });
+        });
+
+        const matches = (condition: any, text: string) =>
+            new RegExp(condition.$regex, condition.$options).test(text);
+
+        it('searches the title for the text the user typed, taken literally', async () => {
+            const filter = await service.buildFilter({
+                organizationId: 'org-uuid',
+                title: 'user.save(',
+            } as any);
+
+            expect(matches(filter.title, 'Guard User.save( calls')).toBe(true);
+            expect(matches(filter.title, 'userXsave call')).toBe(false);
+        });
+
+        it('does not let a search act as a pattern', async () => {
+            const filter = await service.buildFilter({
+                organizationId: 'org-uuid',
+                title: '.*',
+                repositoryName: '(a+)+$',
+            } as any);
+
+            expect(matches(filter.title, 'any issue title')).toBe(false);
+            expect(matches(filter.title, 'a regex .* in a title')).toBe(true);
+            expect(matches(filter['repository.name'], 'aaaa')).toBe(false);
+        });
+
+        it('caps the search text at 200 characters', async () => {
+            const filter = await service.buildFilter({
+                organizationId: 'org-uuid',
+                title: 'x'.repeat(5000),
+            } as any);
+
+            expect(filter.title.$regex).toHaveLength(200);
         });
     });
 

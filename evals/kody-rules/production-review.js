@@ -47,6 +47,22 @@ class InMemoryKodyRulesRepository {
         return organizationId === this.doc.organizationId ? this.entity() : null;
     }
 
+    // The rules the review reads: every rule but the deleted ones.
+    async findLiveRulesByOrganizationId(organizationId) {
+        if (organizationId !== this.doc.organizationId) return null;
+        const doc = JSON.parse(JSON.stringify(this.doc));
+        return this.Entity.create({ ...doc, rules: doc.rules.filter((r) => r.status !== 'deleted') });
+    }
+
+    // The plan sync's per-rule writes in one call; returns the ids it missed.
+    async updateRulesFields(_organizationId, uuid, changes) {
+        const failed = [];
+        for (const { ruleId, patch } of changes) {
+            if (!(await this.updateRule(uuid, ruleId, patch))) failed.push(ruleId);
+        }
+        return failed;
+    }
+
     async existsForOrganization(organizationId) {
         return organizationId === this.doc.organizationId;
     }
@@ -341,9 +357,19 @@ async function reviewCase(c, { rules, compiled, storedConfig = null }) {
         context = await fetchChangedFiles(context, pr, sandbox.repoDir);
         const log = executionLog();
         const stage = agentReviewStage(permission, log, referenceLoader(c, sandbox.repoDir))(rulesRepo);
+        const startedAt = Date.now();
         const out = await stage.execute(context);
+        const stageMs = Date.now() - startedAt;
         return {
             suggestions: [...(out.validSuggestions || []), ...(out.validSuggestionsByPR || [])],
+            // How long the review stage ran, and each changed file as the stage
+            // read it (the quality judge shows the lines around a finding).
+            stageMs,
+            fileContents: Object.fromEntries(
+                (context.changedFiles || [])
+                    .filter((f) => typeof f.fileContent === 'string')
+                    .map((f) => [f.filename, f.fileContent]),
+            ),
             discarded: out.discardedSuggestions || [],
             files: (context.changedFiles || []).map((f) => f.filename),
             reviewWarnings: out.reviewWarnings || [],

@@ -139,34 +139,21 @@
             ],
             "additionalProperties": false
         },
+        "conversation": {
+            "type": "object",
+            "description": "How Kody takes part in the conversation on a pull request.",
+            "properties": {
+                "implicitReplies": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Answer replies in Kody's own review threads even when they do not mention @kody. Off: only an explicit mention is answered."
+                }
+            },
+            "additionalProperties": false
+        },
         "suggestionControl": {
             "type": "object",
             "properties": {
-                "groupingMode": {
-                    "type": "string",
-                    "enum": [
-                        "minimal",
-                        "full"
-                    ],
-                    "default": "full",
-                    "description": "Defines the grouping mode for suggestions."
-                },
-                "limitationType": {
-                    "type": "string",
-                    "enum": [
-                        "file",
-                        "pr",
-                        "severity"
-                    ],
-                    "default": "pr",
-                    "description": "Defines the limitation type for suggestions."
-                },
-                "maxSuggestions": {
-                    "type": "integer",
-                    "default": 9,
-                    "minimum": 9,
-                    "description": "Maximum number of suggestions to provide."
-                },
                 "severityLevelFilter": {
                     "type": "string",
                     "enum": [
@@ -181,70 +168,13 @@
                 "applyFiltersToKodyRules": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Whether to apply all filters (severity and quantity) to Kody Rules. When false, Kody Rules ignore all filters."
-                },
-                "severityLimits": {
-                    "type": "object",
-                    "properties": {
-                        "low": {
-                            "type": "integer",
-                            "default": 0,
-                            "minimum": 0,
-                            "description": "Maximum number of low severity suggestions."
-                        },
-                        "medium": {
-                            "type": "integer",
-                            "default": 0,
-                            "minimum": 0,
-                            "description": "Maximum number of medium severity suggestions."
-                        },
-                        "high": {
-                            "type": "integer",
-                            "default": 0,
-                            "minimum": 0,
-                            "description": "Maximum number of high severity suggestions."
-                        },
-                        "critical": {
-                            "type": "integer",
-                            "default": 0,
-                            "minimum": 0,
-                            "description": "Maximum number of critical severity suggestions."
-                        }
-                    },
-                    "required": [
-                        "low",
-                        "medium",
-                        "high",
-                        "critical"
-                    ],
-                    "additionalProperties": false,
-                    "description": "Limits for suggestions by severity level. Only used when limitationType is 'severity'."
+                    "description": "Whether to apply the severity filter to Kody Rules. When false, Kody Rules ignore it."
                 }
             },
             "required": [
-                "groupingMode",
-                "limitationType",
-                "maxSuggestions",
                 "severityLevelFilter"
             ],
-            "additionalProperties": false,
-            "if": {
-                "properties": {
-                    "limitationType": {
-                        "const": "file"
-                    }
-                }
-            },
-            "then": {
-                "properties": {
-                    "maxSuggestions": {
-                        "maximum": 20
-                    }
-                }
-            },
-            "else": {
-                "properties": {}
-            }
+            "additionalProperties": false
         },
         "ignoredTitleKeywords": {
             "type": "array",
@@ -263,10 +193,11 @@
             "type": "string",
             "enum": [
                 "balanced",
-                "heavy"
+                "heavy",
+                "ultra"
             ],
             "default": "balanced",
-            "description": "How deep a pull request review goes. balanced runs the main reviewer; heavy adds nine specialist reviewers for higher recall, at the cost of more model calls. A review command can ask for the other mode with --heavy or --balanced."
+            "description": "How deep a pull request review goes. balanced runs the main reviewer; heavy adds nine specialist reviewers for higher recall, at the cost of more model calls; ultra runs the heavy review on three of the organization's own models and merges them into one set of comments. A review command can ask for another mode with --heavy, --balanced or --ultra."
         },
         "showStatusFeedback": {
             "type": "boolean",
@@ -306,6 +237,8 @@
             "maxLength": 4000,
             "description": "Team-specific guidance for assessing approval risk."
         },
+        "humanReviewLabelEnabled": { "type": "boolean" },
+        "humanReviewLabelName": { "type": "string", "minLength": 1, "maxLength": 50, "pattern": "^\\S(?:[^\\r\\n]*\\S)?$" },
         "approvalSensitivePaths": {
             "type": "array",
             "maxItems": 100,
@@ -523,10 +456,23 @@
                 "type": "object",
                 "required": [
                     "id",
-                    "name",
-                    "enabled",
-                    "instructions"
+                    "enabled"
                 ],
+                "if": {
+                    "not": {
+                        "properties": {
+                            "id": {
+                                "pattern": "^kodus-"
+                            }
+                        }
+                    }
+                },
+                "then": {
+                    "required": [
+                        "name",
+                        "instructions"
+                    ]
+                },
                 "properties": {
                     "id": {
                         "type": "string",
@@ -574,14 +520,16 @@
                     "type": "string",
                     "enum": [
                         "balanced",
-                        "heavy"
+                        "heavy",
+                        "ultra"
                     ]
                 },
                 "riskFound": {
                     "type": "string",
                     "enum": [
                         "balanced",
-                        "heavy"
+                        "heavy",
+                        "ultra"
                     ]
                 }
             }

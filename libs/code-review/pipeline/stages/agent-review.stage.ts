@@ -59,7 +59,10 @@ import {
     REJECTED_FIX_STATUS,
 } from '@libs/core/infrastructure/config/types/general/codeReview.type';
 import { PriorityStatus } from '@libs/platformData/domain/pullRequests/enums/priorityStatus.enum';
-import { ReviewOrchestratorService } from '@libs/code-review/infrastructure/agents/review-orchestrator.service';
+import {
+    OrchestratorOutput,
+    ReviewOrchestratorService,
+} from '@libs/code-review/infrastructure/agents/review-orchestrator.service';
 import { buildOrchestratorInput } from './build-orchestrator-input';
 import {
     SPECIALISTS_STAGE_NAME,
@@ -72,6 +75,7 @@ import {
     type ReviewKnowledge,
 } from '@libs/code-review/infrastructure/agents/knowledge/review-knowledge';
 import { resolveAgentReviewSettings } from './agent-review-settings';
+import { PRIMARY_REVIEW_AGENTS as CATEGORY_AGENTS } from './primary-review-agents';
 import { ObservabilityService } from '@libs/core/log/observability.service';
 import { FeatureGateService } from '@libs/feature-gate';
 import {
@@ -149,6 +153,13 @@ import {
 } from '@libs/kodyRules/domain/interfaces/kodyRules.interface';
 import { KodyRuleSummaryService } from '@libs/kodyRules/infrastructure/adapters/services/kody-rule-summary.service';
 import {
+    KodyRulesReuseDecision,
+    KodyRulesReuseService,
+    kodyRulesCheckedCount,
+    reviewedBaseRef,
+    reviewedHeadSha,
+} from '../services/kody-rules-reuse.service';
+import {
     collectRepoInstructions,
     shouldCollectRepoInstructions,
     type RepoInstructionsContext,
@@ -158,6 +169,7 @@ import {
     CodeReviewPipelineContext,
     resolvedModel,
     resolvedProvider,
+    usesOrgOwnedKey,
     DedupTraceSuggestionSummary,
     DedupTraceSummary,
 } from '../context/code-review-pipeline.context';
@@ -181,6 +193,11 @@ import {
 } from '@libs/code-review/domain/contracts/pr-decision-store.contract';
 import { BuildPreviousReviewDecisionsUseCase } from '@libs/code-review/application/use-cases/previousReviewDecisions/build-previous-review-decisions.use-case';
 import { CacheService } from '@libs/core/cache/cache.service';
+import {
+    executeUltraReview,
+    type UltraReviewHost,
+} from '@libs/ee/ultra-review/ultra-review.executor';
+import type { UltraModel } from '@libs/code-review/domain/ultra-review-state';
 
 /**
  * Extract valid line ranges from a unified diff patch.
@@ -285,8 +302,14 @@ export function snapLinesToDiff(
 ): Partial<CodeSuggestion> | null {
     if (validRanges.length === 0) return suggestion;
 
-    const start = suggestion.relevantLinesStart;
-    const end = suggestion.relevantLinesEnd;
+    // A model sometimes writes the range backwards (30-19). Both ends are
+    // real lines, only their order is not: measured as given, a reversed
+    // range overlaps no hunk and the finding was dropped as out of diff.
+    const [start, end] =
+        (suggestion.relevantLinesStart ?? 0) >
+        (suggestion.relevantLinesEnd ?? 0)
+            ? [suggestion.relevantLinesEnd, suggestion.relevantLinesStart]
+            : [suggestion.relevantLinesStart, suggestion.relevantLinesEnd];
 
     if (!start || !end) {
         // No lines specified — use the first valid range
@@ -362,6 +385,118 @@ function isGithubDotCom(cloneUrl: string | undefined): boolean {
     }
 }
 
+/** What a review pass hands over instead of publishing (Ultra review). */
+export interface ReviewPassCollected {
+    findings: Partial<CodeSuggestion>[];
+    discarded: Partial<CodeSuggestion>[];
+    customAgentRuns?: OrchestratorOutput['customAgentRuns'];
+    mergedInDedup: Partial<CodeSuggestion>[];
+    dedupTrace?: DedupTraceSummary;
+    /** Whether the category agents finished: an Ultra model's completion. */
+    completion: { completed: boolean; failureReason?: string };
+}
+
+/** How a review pass runs; the defaults are the whole review, published. */
+export interface ReviewPass {
+    scope?: 'all' | 'native' | 'auxiliary';
+    /** The model forced on the pass's agents and later steps. */
+    model?: UltraModel;
+    /** Tells this pass's entries apart on the Pull Requests timeline. */
+    timelineTag?: AgentTimelineTag;
+    /** Takes the pass's findings; the pass then publishes nothing. */
+    collect?: (collected: ReviewPassCollected) => void;
+    /** The agents' loop ended; the later steps (dedup, severity...) follow. */
+    onLoopEnd?: () => void;
+    /**
+     * Fires when the caller gave up on the pass (an Ultra run left behind):
+     * the later steps stop before their next model call.
+     */
+    abandoned?: AbortSignal;
+    /**
+     * What an Ultra review's passes build once between them: they share the
+     * PR's checkout, so a second build would overwrite `.kodus-graph/*` and
+     * re-clone `_linked/<slug>` under a pass already reading them.
+     */
+    shared?: ReviewPassShared;
+}
+
+/** Filled by the first pass that needs each; the others await the same build. */
+export interface ReviewPassShared {
+    callGraph?: Promise<CallGraphBuild>;
+    linkedRepos?: Promise<LinkedRepoGate>;
+}
+
+interface CallGraphBuild {
+    callGraph: string;
+    failed: boolean;
+}
+
+interface LinkedRepoGate {
+    linkedRepoAccess: LinkedRepoAccess | undefined;
+    gateMetadata: CrossRepoGateMetadata | undefined;
+}
+
+/** A pass its caller left behind stops at the next step. */
+class PassAbandonedError extends Error {}
+const throwIfPassAbandoned = (pass: ReviewPass) => {
+    if (pass.abandoned?.aborted) throw new PassAbandonedError('abandoned');
+};
+
+/**
+ * A run's failure reason with no friendly message: it reaches the PR notice of
+ * an Ultra review, so the provider's raw text stays in the logs.
+ */
+const ULTRA_RUN_GENERIC_FAILURE = 'The review stopped on an error.';
+
+/** A run's suffix on its timeline entries: the stage key and the label. */
+export interface AgentTimelineTag {
+    key: string;
+    label: string;
+}
+
+/**
+ * Whether the category agents of a review finished: none failed, ran out of
+ * time or steps, or left findings unverified. A failed lens does not count.
+ */
+export function categoryAgentsCompletion(
+    result: Pick<OrchestratorOutput, 'failures' | 'incomplete' | 'unverified'>,
+    describeError: (error: Error) => string,
+): ReviewPassCollected['completion'] {
+    const failure = (result.failures ?? []).find((f) =>
+        CATEGORY_AGENTS.has(f.agentName),
+    );
+    if (failure) {
+        return {
+            completed: false,
+            failureReason: describeError(failure.error),
+        };
+    }
+    const cut = (result.incomplete ?? []).find((c) =>
+        CATEGORY_AGENTS.has(c.agentName),
+    );
+    if (cut) {
+        return {
+            completed: false,
+            failureReason:
+                cut.finishReason === 'truncated'
+                    ? 'The model provider cut its answer short.'
+                    : cut.finishReason === 'no-result'
+                      ? 'The model ended without submitting a result.'
+                      : 'The review ran out of time or steps.',
+        };
+    }
+    const gap = (result.unverified ?? []).find((g) =>
+        CATEGORY_AGENTS.has(g.agentName),
+    );
+    if (gap) {
+        return {
+            completed: false,
+            failureReason: `${gap.unverifiedCount} finding(s) could not be verified.`,
+        };
+    }
+    return { completed: true };
+}
+
 @Injectable()
 export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContext> {
     readonly stageName = 'AgentReviewStage';
@@ -415,8 +550,123 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
         @Optional()
         @Inject(CUSTOM_AGENT_RUN_LOG_TOKEN)
         private readonly customAgentRunLog?: ICustomAgentRunLog,
+        // Optional so specs that construct the stage manually still compile;
+        // without it a retry always runs the Kody Rules.
+        @Optional()
+        private readonly kodyRulesReuse?: KodyRulesReuseService,
     ) {
         super();
+    }
+
+    /** What an Ultra review (libs/ee/ultra-review) runs through. */
+    private ultraReviewHost(): UltraReviewHost {
+        return {
+            reviewPass: (context, pass) => this.reviewPass(context, pass),
+            runContext: (context, model, sandbox, signal) =>
+                this.updateContext(context, (draft) => {
+                    draft.parentSignal = signal;
+                    draft.sandboxHandle = sandbox;
+                    // Every later step of the run (dedup, severity,
+                    // enrichment, formatter) calls the run's model.
+                    draft.codeReviewConfig.byokConfig = model.slot;
+                    draft.codeReviewConfig.resolvedModelSlot = model.slot;
+                    draft.heavy = true;
+                    draft.analyzerFindings = [];
+                    draft.errors = [];
+                    draft.lastReviewError = undefined;
+                }),
+            update: (context, recipe) => this.updateContext(context, recipe),
+            mergeFindings: (findings, prNumber, slot, context, signal) =>
+                this.deduplicateSuggestions(
+                    findings,
+                    prNumber,
+                    slot,
+                    {
+                        organizationId:
+                            context.organizationAndTeamData?.organizationId,
+                        teamId: context.organizationAndTeamData?.teamId,
+                        pullRequestId: prNumber,
+                        repositoryId: context.repository?.id,
+                    },
+                    signal,
+                ),
+            crossDedupStreams: (
+                nonRules,
+                kodyRules,
+                prNumber,
+                context,
+                signal,
+            ) =>
+                this.crossDedupStreams(
+                    nonRules,
+                    kodyRules,
+                    prNumber,
+                    context,
+                    {
+                        organizationId:
+                            context.organizationAndTeamData?.organizationId,
+                        teamId: context.organizationAndTeamData?.teamId,
+                        pullRequestId: prNumber,
+                        repositoryId: context.repository?.id,
+                    },
+                    signal,
+                ),
+            customAgentsById: async (context) =>
+                indexCustomAgents(await this.resolveCustomAgents(context)),
+            publishFindings: (context, input) =>
+                this.publishFindings(context, input),
+            recordTimeline: async (context, entry) => {
+                const executionUuid =
+                    context.pipelineMetadata?.lastExecution?.uuid;
+                const filter = executionUuid
+                    ? { uuid: executionUuid }
+                    : {
+                          pullRequestNumber: context.pullRequest?.number,
+                          repositoryId: context.repository?.id,
+                      };
+                const metadata = {
+                    visibility: 'secondary',
+                    label: entry.label,
+                    ...entry.metadata,
+                };
+                try {
+                    // Created in progress, then finished on the entry alone:
+                    // the execution's own status stays the pipeline's.
+                    const created =
+                        await this.automationExecutionService.updateCodeReview(
+                            filter,
+                            { status: AutomationStatus.IN_PROGRESS },
+                            entry.label,
+                            entry.stageName,
+                            metadata,
+                        );
+                    const uuid = created?.stageLog?.uuid;
+                    if (uuid) {
+                        await this.automationExecutionService.updateStageLog(
+                            uuid,
+                            {
+                                status: entry.status,
+                                message: entry.label,
+                                metadata,
+                                finishedAt: new Date(),
+                            },
+                        );
+                    }
+                } catch (error) {
+                    this.logger.warn({
+                        message: `[ULTRA] Could not write the ${entry.stageName} timeline entry`,
+                        context: this.stageName,
+                        error,
+                        metadata: {
+                            organizationId:
+                                context.organizationAndTeamData?.organizationId,
+                            teamId: context.organizationAndTeamData?.teamId,
+                            prNumber: context.pullRequest?.number,
+                        },
+                    });
+                }
+            },
+        };
     }
 
     /**
@@ -621,6 +871,41 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
      * the review never blocks on summarization. The frozen context is never
      * mutated — callers pass the result via OrchestratorInputComputed.
      */
+    /**
+     * Whether this run reuses the Kody Rules a failed attempt on the same
+     * commit already checked (#2412). Undefined when there are no rules to
+     * reuse or the service is absent; a failed lookup runs the rules.
+     */
+    private async decideKodyRulesReuse(
+        context: CodeReviewPipelineContext,
+    ): Promise<KodyRulesReuseDecision | undefined> {
+        if (
+            !this.kodyRulesReuse ||
+            context.onlyCustomAgent ||
+            !context.codeReviewConfig?.kodyRules?.length
+        ) {
+            return undefined;
+        }
+        try {
+            return await this.kodyRulesReuse.decide(context);
+        } catch (error) {
+            this.logger.warn({
+                message: `[kody-rules-reuse] decision failed for PR#${context.pullRequest?.number}; running the rules`,
+                context: this.stageName,
+                error,
+                metadata: {
+                    organizationId:
+                        context.organizationAndTeamData?.organizationId,
+                    teamId: context.organizationAndTeamData?.teamId,
+                    prNumber: context.pullRequest?.number,
+                    executionUuid:
+                        context.pipelineMetadata?.lastExecution?.uuid,
+                },
+            });
+            return { reused: false, reason: 'lookup_failed' };
+        }
+    }
+
     private async prepareKodyRulesForReview(
         context: CodeReviewPipelineContext,
     ): Promise<Partial<IKodyRule>[] | undefined> {
@@ -787,6 +1072,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 customAgents,
                 context.onlyCustomAgent,
                 context.riskAssessment,
+                context.pullRequest,
             ),
             changedFiles,
             baseBranch:
@@ -803,18 +1089,69 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
         });
     }
 
+    /**
+     * Give the review's sandbox lease back once the orchestrator returns: it
+     * is the review's last reader of the checkout, and everything after it
+     * reads the diff the platform returned (#2628). Another holder of the
+     * PR's sandbox, such as a `@kody` reply, keeps it running. Not awaited by
+     * the stage: on the local provider the release deletes the clone, and the
+     * comments must not wait for it; the observer awaits the same release at
+     * pipeline end.
+     */
+    private async releaseSandbox(
+        context: CodeReviewPipelineContext,
+    ): Promise<void> {
+        try {
+            await context.sandboxHandle?.cleanup?.();
+        } catch (error) {
+            this.logger.warn({
+                message: `[AGENT] Could not release the sandbox for PR#${context.pullRequest?.number}; the lease TTL reaper frees it`,
+                context: this.stageName,
+                error,
+                metadata: {
+                    organizationId:
+                        context.organizationAndTeamData?.organizationId,
+                    prNumber: context.pullRequest?.number,
+                },
+            });
+        }
+    }
+
     protected async executeStage(
         context: CodeReviewPipelineContext,
     ): Promise<CodeReviewPipelineContext> {
+        // `@kody -v <slug>` asks one custom agent for one more opinion: the
+        // models' review already ran, so it runs alone as always.
+        if (context.ultra && !context.onlyCustomAgent) {
+            return executeUltraReview(context, this.ultraReviewHost());
+        }
+        return this.reviewPass(context);
+    }
+
+    /**
+     * One review of the PR: the agents, then every step up to the comments.
+     * With no `pass` it is the whole review and publishes; an Ultra review
+     * runs it once per model (`native`, with that model forced, on the PR's
+     * sandbox) and once for Kody Rules and the custom agents (`auxiliary`),
+     * each handing its findings to `collect` instead of publishing.
+     */
+    private async reviewPass(
+        context: CodeReviewPipelineContext,
+        pass: ReviewPass = {},
+    ): Promise<CodeReviewPipelineContext> {
+        const scope = pass.scope ?? 'all';
         const prNumber = context.pullRequest?.number;
         const changedFiles = context.changedFiles ?? [];
         // The ignored files a custom agent names explicitly (#2172), with the
         // content and line numbers FetchChangedFilesStage gave them; they are
         // a review of their own when every changed file is ignored.
-        const ignoredChangedFiles = ignoredFilesForCustomAgents(
-            context,
-            context.ignoredFileChanges,
-        );
+        const ignoredChangedFiles =
+            scope === 'native'
+                ? []
+                : ignoredFilesForCustomAgents(
+                      context,
+                      context.ignoredFileChanges,
+                  );
 
         if (!changedFiles.length && !ignoredChangedFiles.length) {
             return context;
@@ -950,6 +1287,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                         (agent) => [customAgentSlug(agent.name), agent.name],
                     ),
                 ),
+                pass.timelineTag,
             );
 
             // Generate call graph context from AST graph in DB (via kodus-graph in E2B sandbox)
@@ -978,59 +1316,25 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 stageWarnings.push(
                     buildSandboxUnavailableWarning({
                         modelName: effectiveModelName || 'unknown',
+                        reason: context.sandboxUnavailableReason,
+                        cause: context.sandboxUnavailableDetail,
                     }),
                 );
             }
 
             if (shouldBuildCallGraph) {
-                try {
-                    if (context.sandboxHandle?.run) {
-                        const repo =
-                            await this.repositoryService.findByExternalId(
-                                context.platformType,
-                                String(context.repository?.id || ''),
-                            );
-
-                        const baseBranch =
-                            context.sandboxHandle?.baseBranch ||
-                            context.pullRequest?.base?.ref ||
-                            context.repository?.defaultBranch;
-
-                        if (repo?.astGraphStatus === AstGraphStatus.READY) {
-                            callGraph = await this.graphContext.generateContext(
-                                context.sandboxHandle,
-                                changedFiles,
-                                repo.uuid,
-                                baseBranch,
-                            );
-                        } else {
-                            callGraph =
-                                await this.graphContext.generateContextLegacy(
-                                    context.sandboxHandle,
-                                    changedFiles,
-                                    baseBranch,
-                                );
-                        }
-                    }
-                } catch (err) {
-                    // Without a checkout the graph cannot build; that loss is
-                    // already SANDBOX_UNAVAILABLE.
-                    if (hasCheckout) {
-                        stageWarnings.push(
-                            buildCallGraphFailedWarning({
-                                modelName: effectiveModelName || 'unknown',
-                            }),
-                        );
-                    }
-                    this.logger.warn({
-                        message: `[AGENT] Call graph failed for PR#${prNumber}, proceeding without it`,
-                        context: this.stageName,
-                        error: err,
-                        metadata: {
-                            sandboxType: context.sandboxHandle?.type,
-                            hasSandbox: !!context.sandboxHandle?.run,
-                        },
-                    });
+                const built = await (pass.shared
+                    ? (pass.shared.callGraph ??= this.buildCallGraph(context))
+                    : this.buildCallGraph(context));
+                callGraph = built.callGraph;
+                // Without a checkout the graph cannot build; that loss is
+                // already SANDBOX_UNAVAILABLE.
+                if (built.failed && hasCheckout) {
+                    stageWarnings.push(
+                        buildCallGraphFailedWarning({
+                            modelName: effectiveModelName || 'unknown',
+                        }),
+                    );
                 }
             }
 
@@ -1043,11 +1347,13 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             // Deterministic boundary gate (#1576): only arm linked-repo tools
             // + prompt when the diff touches boundary surface. Config alone is
             // not enough — pure internal refactors stay single-repo.
-            const { linkedRepoAccess, gateMetadata } =
-                await this.resolveLinkedRepoAccessWithGate(
-                    context,
-                    changedFiles,
-                );
+            const { linkedRepoAccess, gateMetadata } = await (pass.shared
+                ? (pass.shared.linkedRepos ??=
+                      this.resolveLinkedRepoAccessWithGate(
+                          context,
+                          changedFiles,
+                      ))
+                : this.resolveLinkedRepoAccessWithGate(context, changedFiles));
             const crossRepoLost = crossRepoUnavailableWarning({
                 configured:
                     context.codeReviewConfig?.linkedRepositories?.length ?? 0,
@@ -1065,7 +1371,10 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 prNumber,
             );
 
-            const customAgents = await this.resolveCustomAgents(context);
+            const customAgents =
+                scope === 'native'
+                    ? []
+                    : await this.resolveCustomAgents(context);
             const customAgentsById: CustomAgentsById =
                 indexCustomAgents(customAgents);
             const reviewKnowledge = await this.resolveReviewKnowledge(
@@ -1074,31 +1383,81 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 changedFiles,
             );
             stageWarnings.push(...reviewKnowledge.warnings);
-            const result = await this.reviewOrchestrator.execute({
-                ...buildOrchestratorInput(context, {
-                    changedFiles,
-                    prNumber,
-                    repositoryId,
-                    reviewOptions,
-                    onAgentProgress,
-                    gitHubToken: await this.resolveGitHubToken(context),
-                    callGraph,
-                    adaptiveProfile,
-                    kodyRules: await this.prepareKodyRulesForReview(context),
-                    linkedRepoAccess,
-                    repoInstructions,
-                }),
-                customAgents,
-                onlyCustomAgent: context.onlyCustomAgent,
-                ignoredChangedFiles,
-                knowledgeByTarget: reviewKnowledge.byTarget,
-                knowledgeReader: reviewKnowledge.reader,
-                customAgentTooling: {
-                    sandbox: context.sandboxHandle,
-                    installedClis: context.customAgentClis?.byAgentId,
-                    onCliRun: (run) => cliRuns.push(run),
-                },
-            });
+            const kodyRulesReuse =
+                scope === 'native'
+                    ? undefined
+                    : await this.decideKodyRulesReuse(context);
+            if (kodyRulesReuse?.reused) {
+                const reusedFrom = kodyRulesReuse.mark.reusedFrom;
+                context = this.updateContext(context, (draft) => {
+                    draft.kodyRulesReusedFrom = reusedFrom;
+                });
+                // Written now, so a further retry reuses them even if this
+                // one fails before its end.
+                await this.kodyRulesReuse!.writeMark(
+                    context,
+                    kodyRulesReuse.mark,
+                );
+            }
+            let result: OrchestratorOutput;
+            try {
+                result = await this.reviewOrchestrator.execute({
+                    ...buildOrchestratorInput(context, {
+                        changedFiles,
+                        prNumber,
+                        repositoryId,
+                        reviewOptions,
+                        onAgentProgress,
+                        gitHubToken: await this.resolveGitHubToken(context),
+                        callGraph,
+                        adaptiveProfile,
+                        // A reuse leaves codeReviewConfig.kodyRules alone:
+                        // severity, anchoring and the repeat check read it.
+                        kodyRules:
+                            scope === 'native' || kodyRulesReuse?.reused
+                                ? []
+                                : await this.prepareKodyRulesForReview(context),
+                        linkedRepoAccess,
+                        repoInstructions,
+                    }),
+                    ...(pass.model && {
+                        forcedModel: pass.model.slot,
+                        // Each model runs the heavy review: the lenses on.
+                        heavy: true,
+                    }),
+                    ...(scope === 'native' && { analyzerFindings: [] }),
+                    agentScope: scope,
+                    customAgents,
+                    onlyCustomAgent: context.onlyCustomAgent,
+                    pullRequest: context.pullRequest,
+                    ignoredChangedFiles,
+                    knowledgeByTarget: reviewKnowledge.byTarget,
+                    knowledgeReader: reviewKnowledge.reader,
+                    customAgentTooling: {
+                        sandbox: context.sandboxHandle,
+                        installedClis: context.customAgentClis?.byAgentId,
+                        onCliRun: (run) => cliRuns.push(run),
+                    },
+                });
+            } finally {
+                // An Ultra run shares the PR's sandbox with the other runs:
+                // the executor releases it after the last one.
+                if (scope === 'all') void this.releaseSandbox(context);
+            }
+            pass.onLoopEnd?.();
+
+            if (kodyRulesReuse && !kodyRulesReuse.reused) {
+                const ruleFindings = kodyRulesCheckedCount(result);
+                const headSha = reviewedHeadSha(context);
+                const baseRef = reviewedBaseRef(context);
+                if (ruleFindings !== undefined && headSha && baseRef) {
+                    await this.kodyRulesReuse!.writeMark(context, {
+                        headSha,
+                        baseRef,
+                        ruleFindings,
+                    });
+                }
+            }
 
             // Snapshot linked-repo metadata after the review so clone status
             // (ready/failed) reflects what the agent actually used. When the
@@ -1123,7 +1482,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
 
             // Emit profile-driven warnings up here at the stage so they
             // surface even when the agent's overhead preflight throws
-            // before its own emission points. These four are decided
+            // before its own emission points. These are decided
             // purely by the resolved profile — no PR-specific condition
             // needed. The agent will re-emit some of them when it runs;
             // dedupReviewWarnings folds the duplicates so the user sees
@@ -1142,9 +1501,6 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             }
             if (adaptiveProfile.compactPrompt) {
                 emitStageWarning('PROMPT_COMPACTED');
-            }
-            if (adaptiveProfile.allOptional) {
-                emitStageWarning('HUNK_HEADERS_ONLY');
             }
 
             const durationMs = Date.now() - startTime;
@@ -1168,25 +1524,64 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 },
             });
 
-            // Classify agent failures so the pipeline's final conclusion
-            // reflects them. Core agents (bug / security / performance /
-            // generalist) are the primary output — losing one of them is a
-            // critical error and should red-flag the check. Kody-rules is
-            // auxiliary: the review still has value from the core agents,
-            // so its failure is partial (maps to NEUTRAL on GitHub).
-            const CRITICAL_AGENTS = new Set([
-                'generalist',
-                'bug',
-                'security',
-                'performance',
-            ]);
+            // Core agents supply the main review. Failures in Kody Rules
+            // and custom agents are always partial.
+            const CRITICAL_AGENTS = CATEGORY_AGENTS;
+            const generalistCompletion = categoryAgentsCompletion(
+                result,
+                (error) =>
+                    (
+                        getClassification(error) ??
+                        classifyLLMError(
+                            error,
+                            resolvedProvider(context, error),
+                        )
+                    ).friendlyMessage || ULTRA_RUN_GENERIC_FAILURE,
+            );
 
-            for (const failure of result.failures || []) {
-                // A custom agent is auxiliary, like kody-rules: its failure
-                // leaves the review partial, not failed.
-                const severity = CRITICAL_AGENTS.has(failure.agentName)
-                    ? 'critical'
-                    : 'partial';
+            const failures = result.failures ?? [];
+            const criticalFailures: typeof failures = [];
+
+            // Classify against the provider that ANSWERED, not the one
+            // resolved before the run. The friendly sentence names the
+            // provider inline ("the key (openai) appears invalid"), so
+            // classifying with the pre-run slot after a cascade puts one
+            // provider in the prose and another in the facts line — the
+            // same never-co-occurred pair, split across two fields.
+            // A classification already attached by byok-model-wrapper is
+            // anchored to the attempt that raised it, so it is preferred.
+            const classifyFailure = (f: (typeof failures)[number]) =>
+                getClassification(f.error) ??
+                classifyLLMError(f.error, resolvedProvider(context, f.error));
+
+            // Fulfilled tasks include auxiliary agents and reviewers that
+            // stopped early or lost findings during verification.
+            const completedPrimaryAgents = (result.agentResults ?? []).filter(
+                (agent) =>
+                    CRITICAL_AGENTS.has(agent.agentCategory) &&
+                    agent.finishReason === 'stop' &&
+                    !agent.hitHardLimit &&
+                    !agent.discardedByVerifyError?.length,
+            );
+
+            for (const failure of failures) {
+                const errorCategory = classifyFailure(failure).category;
+                const orgOwnedKey = usesOrgOwnedKey(context, failure.error);
+                // A sibling's review still counts when the org's credits run out.
+                const partialQuotaFailure =
+                    errorCategory === LlmErrorCategory.QUOTA_EXCEEDED &&
+                    orgOwnedKey &&
+                    completedPrimaryAgents.some(
+                        (agent) => agent.agentCategory !== failure.agentName,
+                    );
+                const severity =
+                    CRITICAL_AGENTS.has(failure.agentName) &&
+                    !partialQuotaFailure
+                        ? 'critical'
+                        : 'partial';
+                if (severity === 'critical') {
+                    criticalFailures.push(failure);
+                }
 
                 context = this.updateContext(context, (draft) => {
                     if (!draft.errors) {
@@ -1201,6 +1596,8 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                         metadata: {
                             agentName: failure.agentName,
                             category: failure.category,
+                            errorCategory,
+                            orgOwnedKey,
                             prNumber,
                         },
                     });
@@ -1283,30 +1680,17 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             // context for the message. A critical agent with a mapped (non-
             // UNKNOWN) classification wins; fall back to any critical, then
             // any failure.
-            const failures = result.failures ?? [];
-
             if (failures.length > 0) {
-                // Classify against the provider that ANSWERED, not the one
-                // resolved before the run. The friendly sentence names the
-                // provider inline ("the key (openai) appears invalid"), so
-                // classifying with the pre-run slot after a cascade puts one
-                // provider in the prose and another in the facts line — the
-                // same never-co-occurred pair, split across two fields.
-                // A classification already attached by byok-model-wrapper is
-                // anchored to the attempt that raised it, so it is preferred.
-                const classifyFailure = (f: (typeof failures)[number]) =>
-                    getClassification(f.error) ??
-                    classifyLLMError(
-                        f.error,
-                        resolvedProvider(context, f.error),
-                    );
-                const criticalFailures = failures.filter((f) =>
-                    CRITICAL_AGENTS.has(f.agentName),
-                );
                 const ranked = (
                     criticalFailures.length > 0 ? criticalFailures : failures
                 ).slice();
                 ranked.sort((a, b) => {
+                    // A partial run has no critical failure; the primary
+                    // reviewer that did not run is the one the notice names,
+                    // not an auxiliary agent (Kody Rules, a custom agent).
+                    const aPrimary = CRITICAL_AGENTS.has(a.agentName);
+                    const bPrimary = CRITICAL_AGENTS.has(b.agentName);
+                    if (aPrimary !== bPrimary) return aPrimary ? -1 : 1;
                     const aMapped =
                         classifyFailure(a).category !==
                         LlmErrorCategory.UNKNOWN;
@@ -1442,6 +1826,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 context.codeReviewConfig?.kodyRules ?? [],
                 allDiscarded,
                 logIds,
+                new Set(changedFiles.map((f) => f.filename)),
             );
 
             const validatedSuggestions = this.normalizeSuggestionLabels(
@@ -1469,9 +1854,12 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             // against the model's findings instead of arriving as a parallel
             // set of comments on the same lines. Their severity is already on
             // the v2 scale, so they skip normalizeSeverity.
-            const analyzerSuggestions = analyzerFindingsToSuggestions(
-                context.analyzerFindings ?? [],
-            );
+            const analyzerSuggestions =
+                scope === 'native'
+                    ? []
+                    : analyzerFindingsToSuggestions(
+                          context.analyzerFindings ?? [],
+                      );
 
             // #2097: what an earlier comment on this PR already raised is not
             // posted again. Runs on each occurrence, before the dedups below
@@ -1479,6 +1867,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             // them, a group was kept or dropped whole by whichever occurrence
             // had the longest text. Also before the severity and formatter
             // passes, so a repeat costs no further model call.
+            throwIfPassAbandoned(pass);
             const repeatCheck = await this.dropRepeatsOnCitedCode(
                 context,
                 severityNormalizedNonRules,
@@ -1489,6 +1878,18 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 telemetryMeta,
             );
             let severityNormalized = repeatCheck.kept;
+            // A line-less rule finding is posted PR-level, with or without a
+            // file, and its text is cited and linked below: the record keeps
+            // the claim as the next round's repeat check will compare it.
+            for (const s of severityNormalized) {
+                if (
+                    s.label === 'kody_rules' &&
+                    !s.relevantLinesStart &&
+                    s.suggestionContent
+                ) {
+                    s.repeatClaim = s.suggestionContent;
+                }
+            }
 
             // A custom agent's own severity floor and comment limit apply
             // whatever the team's filter is (#2172), and also before dedup:
@@ -1521,6 +1922,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 allDiscarded.push(...capped.overflow);
             }
 
+            throwIfPassAbandoned(pass);
             const dedup = await this.dedupSuggestionStreams(
                 severityNormalized,
                 prNumber,
@@ -1542,6 +1944,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             // let the formatter LLM strip or reword the link when it
             // collapses WHAT/WHY/HOW into natural prose.
 
+            throwIfPassAbandoned(pass);
             deduped = await this.reclassifyAndFilterSeverity(
                 deduped,
                 context,
@@ -1553,6 +1956,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             // suggestion still standing. After the severity step, so only what
             // reaches the team is enriched; before the title and the formatter,
             // which read what it writes.
+            throwIfPassAbandoned(pass);
             deduped = await this.enrichFinderSuggestions(
                 deduped,
                 context,
@@ -1619,6 +2023,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             // Clean up suggestion text: remove WHAT/WHY/HOW labels, merge into
             // natural prose, then give each comment the shape it needs
             // (format-and-shape-suggestions.ts, also run by evals/format).
+            throwIfPassAbandoned(pass);
             const { formatted, formatTargets, formatError, shapeCounts } =
                 await formatAndShapeSuggestions(deduped, {
                     writingGuidelines,
@@ -1841,279 +2246,40 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             // formatter never sees (same reason as the rule link above).
             applyRevisionLinks(deduped, repeatCheck.history);
 
-            // Separate PR-level kody rules (no anchor) from file-level suggestions.
-            // PR-level suggestions go to validSuggestionsByPR → CreatePrLevelCommentsStage.
-            // A file-anchored finding takes the same route: it is about the
-            // file, so there is no line in the diff to hang it on.
-            // A missing relevantFile alone already means it can't be anchored
-            // to a diff position — a lone relevantLinesStart with no
-            // relevantFile used to fall through to file-level grouping keyed
-            // on '', which never matches a real changed file and silently
-            // dropped the finding as DISCARDED_BY_CODE_DIFF.
-            //
-            // A relevantFile that names a file THIS PR TOUCHES but carries no
-            // line also can't be anchored: calculateCommentStartLine (in
-            // comment-builder.utils.ts) returns undefined for a missing
-            // relevantLinesStart, and create-file-comments.stage.ts posts the
-            // comment anyway with start_line/line both undefined — a broken
-            // inline comment, not a discard. Route it PR-level instead, same
-            // as the no-file case.
-            //
-            // A relevantFile naming a file OUTSIDE this PR must NOT take this
-            // branch even with no line citation: it still needs to go through
-            // the file-level branch below so the `changedFiles` guard discards
-            // it (KRC-20) instead of leaking out as an unanchored PR-level
-            // comment. `changedFilesByName` (built above for the diff-snap
-            // step) tells the two cases apart.
-            //
-            // An analyzer finding on a file whose diff the host withheld takes
-            // no line comment either: GitHub rejects it with 422 "diff is too
-            // large". The analyzers read such a file from a hunk they
-            // recovered, so a lockfile advisory would never reach the PR.
-            const withheldDiffs = new Set(
-                [...changedFiles, ...(context.ignoredFileChanges ?? [])]
-                    .filter((f) => f.filename && !f.patch)
-                    .map((f) => f.filename),
-            );
-            const isPrLevelSuggestion = (s: Partial<CodeSuggestion>): boolean =>
-                (isAnalyzerSuggestion(s) &&
-                    withheldDiffs.has(s.relevantFile)) ||
-                (s.label === 'kody_rules' &&
-                    (!s.relevantFile ||
-                        s.fileAnchored === true ||
-                        (!s.relevantLinesStart &&
-                            changedFilesByName.has(s.relevantFile))));
-            // Agents set to `single-comment` publish one PR-level comment
-            // gathering their findings instead of inline comments (#2172).
-            const singleComments = collectSingleComments(
-                deduped,
-                customAgentsById,
-            );
-            deduped = singleComments.inline;
-            const customAgentSummaries = summarizeCustomAgentRuns(
-                result.customAgentRuns,
-                [...deduped, ...singleComments.grouped],
-                {
-                    agents: context.codeReviewConfig?.customAgents ?? [],
-                    ignoredFiles: context.ignoredFiles ?? [],
-                    // Deleted files sit in ignoredFiles too; the ignored
-                    // changes hold only the files the ignore paths matched.
-                    removedFiles: (context.ignoredFiles ?? []).filter(
-                        (f) =>
-                            !(context.ignoredFileChanges ?? []).some(
-                                (c) => c.filename === f,
-                            ),
-                    ),
-                },
-            );
-            this.logCustomAgentOutcome(
-                context,
-                customAgentSummaries,
-                allDiscarded,
-                mergedInDedup,
-            );
-            this.recordCustomAgentRuns(context, customAgentSummaries);
-            const prLevelSuggestions = deduped.filter(isPrLevelSuggestion);
-            const fileLevelSuggestions = deduped.filter(
-                (s) => !isPrLevelSuggestion(s),
-            );
+            if (pass.collect) {
+                pass.collect({
+                    findings: deduped,
+                    discarded: allDiscarded,
+                    customAgentRuns: result.customAgentRuns,
+                    mergedInDedup,
+                    dedupTrace,
+                    completion: generalistCompletion,
+                });
+                return context;
+            }
 
-            // Sort file-level suggestions: kody_rules first, then by severity
-            // (critical > high > medium > low).
-            const severityOrder: Record<string, number> = {
-                critical: 0,
-                high: 1,
-                medium: 2,
-                low: 3,
-            };
-            fileLevelSuggestions.sort((a, b) => {
-                // kody_rules always first within the same file
-                const aIsRule = a.label === 'kody_rules' ? 0 : 1;
-                const bIsRule = b.label === 'kody_rules' ? 0 : 1;
-                if (aIsRule !== bIsRule) {
-                    return aIsRule - bIsRule;
-                }
-                // Then by severity
-                const aSeverity =
-                    severityOrder[this.normalizeSeverity(a.severity)];
-                const bSeverity =
-                    severityOrder[this.normalizeSeverity(b.severity)];
-                return aSeverity - bSeverity;
+            const reviewed = this.updateContext(context, (draft) => {
+                draft.mainReviewCompleted =
+                    scope === 'all' &&
+                    generalistCompletion.completed &&
+                    completedPrimaryAgents.length > 0 &&
+                    !result.incomplete?.length &&
+                    !result.unverified?.length &&
+                    !result.failures?.length;
             });
-
-            return this.updateContext(context, (draft) => {
-                const byFile = new Map<string, Partial<CodeSuggestion>[]>();
-                for (const s of fileLevelSuggestions) {
-                    const file = s.relevantFile || '';
-                    if (!byFile.has(file)) {
-                        byFile.set(file, []);
-                    }
-                    byFile.get(file)!.push(s);
-                }
-
-                // Build the full set of files we need to emit into
-                // `fileAnalysisResults` — one entry per file that has
-                // EITHER a valid suggestion OR a discarded-by-safeguard
-                // suggestion. Previously we only iterated `byFile`, which
-                // meant files where every suggestion was discarded never
-                // reached `CreateFileCommentsStage` and the fallback
-                // comments for those files silently disappeared from the
-                // review.
-                const discardedByFile = new Map<
-                    string,
-                    Partial<CodeSuggestion>[]
-                >();
-                for (const s of allDiscarded) {
-                    const file = s.relevantFile || '';
-                    if (!file) continue;
-                    if (!discardedByFile.has(file)) {
-                        discardedByFile.set(file, []);
-                    }
-                    discardedByFile.get(file)!.push(s);
-                }
-
-                const allAffectedFiles = new Set<string>([
-                    ...byFile.keys(),
-                    ...discardedByFile.keys(),
-                ]);
-
-                // Keyed once rather than scanned per file: this loop runs over
-                // every affected file and both lists can be large on a wide PR.
-                const changedByName = new Map(
-                    changedFiles.map((f) => [f.filename, f]),
-                );
-                const ignoredByName = new Map(
-                    (context.ignoredFileChanges ?? []).map((f) => [
-                        f.filename,
-                        f,
-                    ]),
-                );
-
-                draft.fileAnalysisResults = [];
-                for (const filename of allAffectedFiles) {
-                    const suggestions = byFile.get(filename) ?? [];
-                    // Analyzer findings legitimately land on files the review
-                    // itself ignores — a lockfile is the common case, since
-                    // ignorePaths hides it from the reviewer while the
-                    // dependency scan still has to report what it introduces.
-                    // Resolving only against changedFiles discarded those.
-                    const file =
-                        changedByName.get(filename) ??
-                        ignoredByName.get(filename);
-                    if (file) {
-                        draft.fileAnalysisResults.push({
-                            validSuggestionsToAnalyze: suggestions,
-                            discardedSuggestionsBySafeGuard:
-                                discardedByFile.get(filename) ?? [],
-                            file,
-                        });
-                    } else if (suggestions.length > 0) {
-                        // Silent drop guard: the agent produced a finding
-                        // for a file that isn't in changedFiles (path
-                        // mismatch, filtered-out test/doc, rename, etc.).
-                        // Previously these disappeared with no trace —
-                        // now we track them as DISCARDED_BY_CODE_DIFF so
-                        // the suggestion still reaches Mongo and can be
-                        // reconciled later.
-                        this.logger.warn({
-                            message: `[AGENT] ${suggestions.length} suggestion(s) dropped — relevantFile "${filename}" not found in changedFiles`,
-                            context: this.stageName,
-                            metadata: {
-                                prNumber,
-                                filename,
-                                suggestionsCount: suggestions.length,
-                                availableFilesSample: changedFiles
-                                    .slice(0, 10)
-                                    .map((f) => f.filename),
-                            },
-                        });
-                        for (const s of suggestions) {
-                            allDiscarded.push({
-                                ...s,
-                                priorityStatus:
-                                    PriorityStatus.DISCARDED_BY_CODE_DIFF,
-                                deliveryStatus: DeliveryStatus.NOT_SENT,
-                            });
-                        }
-                    }
-                    // Files with only discarded suggestions AND no match in
-                    // changedFiles are silently ignored — they can't
-                    // produce a valid comment anchor either way.
-                }
-
-                // PR-level kody rules go to validSuggestionsByPR for CreatePrLevelCommentsStage
-                if (prLevelSuggestions.length > 0) {
-                    if (!draft.validSuggestionsByPR) {
-                        draft.validSuggestionsByPR = [];
-                    }
-                    // An analyzer body opens with its own title, which the
-                    // PR-level comment already shows as its heading, and
-                    // continues with a list that cannot follow a dash.
-                    const withoutTitle = (text: string, title?: string) =>
-                        title && text.startsWith(title)
-                            ? text.slice(title.length).replace(/^[.:]?\s*/, '')
-                            : text;
-                    const cite = (
-                        s: Partial<CodeSuggestion>,
-                        text: string,
-                    ): string => {
-                        const where = s.relevantLinesStart
-                            ? `\`${s.relevantFile}:${s.relevantLinesStart}\``
-                            : `\`${s.relevantFile}\``;
-                        return isAnalyzerSuggestion(s)
-                            ? `${where}\n\n${withoutTitle(text, s.oneSentenceSummary)}`
-                            : `${where} — ${text}`;
-                    };
-                    draft.validSuggestionsByPR.push(
-                        ...prLevelSuggestions.map((s) => ({
-                            id: crypto.randomUUID(),
-                            // Any finding that named a file has to say WHERE,
-                            // since a PR-level comment carries no anchor of
-                            // its own — true whether it's fileAnchored
-                            // (explicitly out-of-hunk) or just missing a
-                            // line. Cite a line only when one is real
-                            // (`!s.relevantLinesStart`, same falsy check
-                            // `isPrLevelSuggestion` uses above): fabricating
-                            // `:1` for a finding that has no line — the
-                            // empty/unparseable-patch case — would point at
-                            // a line that need not exist in the diff at all.
-                            suggestionContent: s.relevantFile
-                                ? cite(s, s.suggestionContent || '')
-                                : s.suggestionContent || '',
-                            oneSentenceSummary: s.oneSentenceSummary || '',
-                            fullExplanation: s.relevantFile
-                                ? cite(
-                                      s,
-                                      s.fullExplanation ||
-                                          s.suggestionContent ||
-                                          '',
-                                  )
-                                : s.fullExplanation,
-                            label: (s.label as any) || 'kody_rules',
-                            severity: this.normalizeSeverity(
-                                s.severity,
-                            ) as SeverityLevel,
-                            brokenKodyRulesIds: s.brokenKodyRulesIds,
-                            deliveryStatus: DeliveryStatus.NOT_SENT,
-                        })),
-                    );
-                }
-
-                if (singleComments.prLevel.length > 0) {
-                    if (!draft.validSuggestionsByPR) {
-                        draft.validSuggestionsByPR = [];
-                    }
-                    draft.validSuggestionsByPR.push(...singleComments.prLevel);
-                }
-
-                draft.dedupTrace = dedupTrace;
-                // File-level only: CreateFileCommentsStage posts every entry as
-                // a line comment, and the PR-level ones are already delivered
-                // through validSuggestionsByPR above.
-                draft.validSuggestions = fileLevelSuggestions;
-                draft.discardedSuggestions = allDiscarded;
+            return this.publishFindings(reviewed, {
+                deduped,
+                allDiscarded,
+                customAgentsById,
+                customAgentRuns: result.customAgentRuns,
+                mergedInDedup,
+                dedupTrace,
+                changedFiles,
+                prNumber,
             });
         } catch (error) {
+            // Left behind by its caller: nothing it would report is read.
+            if (error instanceof PassAbandonedError) return context;
             const durationMs = Date.now() - startTime;
             // Terminal BYOK (suspended key / no credit) → warn: user's provider
             // config, not a Kodus fault. Real fault stays error.
@@ -2136,6 +2302,17 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                     stageError,
                     resolvedProvider(context, stageError),
                 );
+            pass.collect?.({
+                findings: [],
+                discarded: [],
+                mergedInDedup: [],
+                completion: {
+                    completed: false,
+                    failureReason:
+                        classification.friendlyMessage ||
+                        ULTRA_RUN_GENERIC_FAILURE,
+                },
+            });
 
             // Keep going so the end-review comment still gets posted and the
             // check still finalizes — but record the failure as CRITICAL. This
@@ -2153,8 +2330,15 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                     pipelineId: context.pipelineMetadata?.pipelineId,
                     stage: this.stageName,
                     error: stageError,
-                    severity: 'critical',
-                    metadata: { prNumber, durationMs },
+                    // An Ultra review's Kody Rules and custom agents failing
+                    // leave the models' review standing.
+                    severity: scope === 'auxiliary' ? 'partial' : 'critical',
+                    metadata: {
+                        prNumber,
+                        durationMs,
+                        errorCategory: classification.category,
+                        orgOwnedKey: usesOrgOwnedKey(context, stageError),
+                    },
                 });
 
                 if (!draft.lastReviewError) {
@@ -2172,6 +2356,345 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 }
             });
         }
+    }
+
+    /**
+     * Posts the review's findings: a PR-level comment for what has no line in
+     * the diff, a line comment for the rest, and every discarded finding kept
+     * for the record. The last step of a review pass, and of an Ultra review
+     * once its models' findings are merged.
+     */
+    private publishFindings(
+        context: CodeReviewPipelineContext,
+        input: {
+            deduped: Partial<CodeSuggestion>[];
+            allDiscarded: Partial<CodeSuggestion>[];
+            customAgentsById: CustomAgentsById;
+            customAgentRuns: OrchestratorOutput['customAgentRuns'];
+            mergedInDedup: Partial<CodeSuggestion>[];
+            dedupTrace: DedupTraceSummary;
+            changedFiles: FileChange[];
+            prNumber: number;
+        },
+    ): CodeReviewPipelineContext {
+        const {
+            allDiscarded,
+            customAgentsById,
+            customAgentRuns,
+            mergedInDedup,
+            dedupTrace,
+            changedFiles,
+            prNumber,
+        } = input;
+        let deduped = input.deduped;
+        const changedFilesByName = new Map(
+            changedFiles.map((f) => [f.filename, f]),
+        );
+        // Separate PR-level kody rules (no anchor) from file-level suggestions.
+        // PR-level suggestions go to validSuggestionsByPR → CreatePrLevelCommentsStage.
+        // A file-anchored finding takes the same route: it is about the
+        // file, so there is no line in the diff to hang it on.
+        // A missing relevantFile alone already means it can't be anchored
+        // to a diff position — a lone relevantLinesStart with no
+        // relevantFile used to fall through to file-level grouping keyed
+        // on '', which never matches a real changed file and silently
+        // dropped the finding as DISCARDED_BY_CODE_DIFF.
+        //
+        // A relevantFile that names a file THIS PR TOUCHES but carries no
+        // line also can't be anchored: calculateCommentStartLine (in
+        // comment-builder.utils.ts) returns undefined for a missing
+        // relevantLinesStart, and create-file-comments.stage.ts posts the
+        // comment anyway with start_line/line both undefined — a broken
+        // inline comment, not a discard. Route it PR-level instead, same
+        // as the no-file case.
+        //
+        // A relevantFile naming a file OUTSIDE this PR must NOT take this
+        // branch even with no line citation: it still needs to go through
+        // the file-level branch below so the `changedFiles` guard discards
+        // it (KRC-20) instead of leaking out as an unanchored PR-level
+        // comment. `changedFilesByName` (built above for the diff-snap
+        // step) tells the two cases apart.
+        //
+        // A file the PR carries without a patch has no hunk to anchor a
+        // line comment to, and GitHub answers 422 on every attempt. Two
+        // shapes reach this. A diff the host withheld ("diff is too
+        // large") is the first: the analyzers read such a file from a hunk
+        // they recovered, so a lockfile advisory would never reach the PR.
+        // A file moved without a content change is the second: a 100%
+        // similarity rename has no hunks at all, and the host rejects the
+        // comment with "could not be resolved". A patch can also be there
+        // and still hold no hunk: GitLab sends "Binary files ... differ"
+        // for a binary rename, and a mode-only change comes as `modified`
+        // with an empty patch (the GitHub adapter turns GitHub's missing
+        // patch on a file with no changed line into an empty one).
+        // Route those PR-level, citing file:line, whoever found it. A plain
+        // edit with no patch at all is only withheld (analyzers alone).
+        const allChanges = [
+            ...changedFiles,
+            ...(context.ignoredFileChanges ?? []),
+        ];
+        const withheldDiffs = new Set(
+            allChanges
+                .filter((f) => f.filename && !f.patch)
+                .map((f) => f.filename),
+        );
+        const withoutHunks = new Set(
+            allChanges
+                .filter((f) =>
+                    !f.filename
+                        ? false
+                        : typeof f.patch === 'string'
+                          ? !/^@@ /m.test(f.patch)
+                          : ['renamed', 'copied', 'changed'].includes(f.status),
+                )
+                .map((f) => f.filename),
+        );
+        const isPrLevelSuggestion = (s: Partial<CodeSuggestion>): boolean =>
+            (!!s.relevantFile &&
+                (withoutHunks.has(s.relevantFile) ||
+                    (isAnalyzerSuggestion(s) &&
+                        withheldDiffs.has(s.relevantFile)))) ||
+            (s.label === 'kody_rules' &&
+                (!s.relevantFile ||
+                    s.fileAnchored === true ||
+                    (!s.relevantLinesStart &&
+                        changedFilesByName.has(s.relevantFile))));
+        // Agents set to `single-comment` publish one PR-level comment
+        // gathering their findings instead of inline comments (#2172).
+        const singleComments = collectSingleComments(deduped, customAgentsById);
+        deduped = singleComments.inline;
+        const customAgentSummaries = summarizeCustomAgentRuns(
+            customAgentRuns,
+            [...deduped, ...singleComments.grouped],
+            {
+                agents: context.codeReviewConfig?.customAgents ?? [],
+                ignoredFiles: context.ignoredFiles ?? [],
+                // Deleted files sit in ignoredFiles too; the ignored
+                // changes hold only the files the ignore paths matched.
+                removedFiles: (context.ignoredFiles ?? []).filter(
+                    (f) =>
+                        !(context.ignoredFileChanges ?? []).some(
+                            (c) => c.filename === f,
+                        ),
+                ),
+            },
+        );
+        this.logCustomAgentOutcome(
+            context,
+            customAgentSummaries,
+            allDiscarded,
+            mergedInDedup,
+        );
+        this.recordCustomAgentRuns(context, customAgentSummaries);
+        const prLevelSuggestions = deduped.filter(isPrLevelSuggestion);
+        const fileLevelSuggestions = deduped.filter(
+            (s) => !isPrLevelSuggestion(s),
+        );
+
+        // Sort file-level suggestions: kody_rules first, then by severity
+        // (critical > high > medium > low).
+        const severityOrder: Record<string, number> = {
+            critical: 0,
+            high: 1,
+            medium: 2,
+            low: 3,
+        };
+        fileLevelSuggestions.sort((a, b) => {
+            // kody_rules always first within the same file
+            const aIsRule = a.label === 'kody_rules' ? 0 : 1;
+            const bIsRule = b.label === 'kody_rules' ? 0 : 1;
+            if (aIsRule !== bIsRule) {
+                return aIsRule - bIsRule;
+            }
+            // Then by severity
+            const aSeverity = severityOrder[this.normalizeSeverity(a.severity)];
+            const bSeverity = severityOrder[this.normalizeSeverity(b.severity)];
+            return aSeverity - bSeverity;
+        });
+
+        return this.updateContext(context, (draft) => {
+            const byFile = new Map<string, Partial<CodeSuggestion>[]>();
+            for (const s of fileLevelSuggestions) {
+                const file = s.relevantFile || '';
+                if (!byFile.has(file)) {
+                    byFile.set(file, []);
+                }
+                byFile.get(file)!.push(s);
+            }
+
+            // Build the full set of files we need to emit into
+            // `fileAnalysisResults` — one entry per file that has
+            // EITHER a valid suggestion OR a discarded-by-safeguard
+            // suggestion. Previously we only iterated `byFile`, which
+            // meant files where every suggestion was discarded never
+            // reached `CreateFileCommentsStage` and the fallback
+            // comments for those files silently disappeared from the
+            // review.
+            const discardedByFile = new Map<
+                string,
+                Partial<CodeSuggestion>[]
+            >();
+            for (const s of allDiscarded) {
+                const file = s.relevantFile || '';
+                if (!file) continue;
+                if (!discardedByFile.has(file)) {
+                    discardedByFile.set(file, []);
+                }
+                discardedByFile.get(file)!.push(s);
+            }
+
+            const allAffectedFiles = new Set<string>([
+                ...byFile.keys(),
+                ...discardedByFile.keys(),
+            ]);
+
+            // Keyed once rather than scanned per file: this loop runs over
+            // every affected file and both lists can be large on a wide PR.
+            const changedByName = new Map(
+                changedFiles.map((f) => [f.filename, f]),
+            );
+            const ignoredByName = new Map(
+                (context.ignoredFileChanges ?? []).map((f) => [f.filename, f]),
+            );
+
+            draft.fileAnalysisResults = [];
+            for (const filename of allAffectedFiles) {
+                const suggestions = byFile.get(filename) ?? [];
+                // Analyzer findings legitimately land on files the review
+                // itself ignores — a lockfile is the common case, since
+                // ignorePaths hides it from the reviewer while the
+                // dependency scan still has to report what it introduces.
+                // Resolving only against changedFiles discarded those.
+                const file =
+                    changedByName.get(filename) ?? ignoredByName.get(filename);
+                if (file) {
+                    draft.fileAnalysisResults.push({
+                        validSuggestionsToAnalyze: suggestions,
+                        discardedSuggestionsBySafeGuard:
+                            discardedByFile.get(filename) ?? [],
+                        file,
+                    });
+                } else if (suggestions.length > 0) {
+                    // Silent drop guard: the agent produced a finding
+                    // for a file that isn't in changedFiles (path
+                    // mismatch, filtered-out test/doc, rename, etc.).
+                    // Previously these disappeared with no trace —
+                    // now we track them as DISCARDED_BY_CODE_DIFF so
+                    // the suggestion still reaches Mongo and can be
+                    // reconciled later.
+                    this.logger.warn({
+                        message: `[AGENT] ${suggestions.length} suggestion(s) dropped — relevantFile "${filename}" not found in changedFiles`,
+                        context: this.stageName,
+                        metadata: {
+                            prNumber,
+                            filename,
+                            suggestionsCount: suggestions.length,
+                            availableFilesSample: changedFiles
+                                .slice(0, 10)
+                                .map((f) => f.filename),
+                        },
+                    });
+                    for (const s of suggestions) {
+                        allDiscarded.push({
+                            ...s,
+                            priorityStatus:
+                                PriorityStatus.DISCARDED_BY_CODE_DIFF,
+                            deliveryStatus: DeliveryStatus.NOT_SENT,
+                        });
+                    }
+                }
+                // Files with only discarded suggestions AND no match in
+                // changedFiles are silently ignored — they can't
+                // produce a valid comment anchor either way.
+            }
+
+            // PR-level kody rules go to validSuggestionsByPR for CreatePrLevelCommentsStage
+            if (prLevelSuggestions.length > 0) {
+                if (!draft.validSuggestionsByPR) {
+                    draft.validSuggestionsByPR = [];
+                }
+                // An analyzer body opens with its own title, which the
+                // PR-level comment already shows as its heading, and
+                // continues with a list that cannot follow a dash.
+                const withoutTitle = (text: string, title?: string) =>
+                    title && text.startsWith(title)
+                        ? text.slice(title.length).replace(/^[.:]?\s*/, '')
+                        : text;
+                const cite = (
+                    s: Partial<CodeSuggestion>,
+                    text: string,
+                ): string => {
+                    // A negative line is a model's "no line", not a place.
+                    const where =
+                        s.relevantLinesStart > 0
+                            ? `\`${s.relevantFile}:${s.relevantLinesStart}\``
+                            : `\`${s.relevantFile}\``;
+                    return isAnalyzerSuggestion(s)
+                        ? `${where}\n\n${withoutTitle(text, s.oneSentenceSummary)}`
+                        : `${where} — ${text}`;
+                };
+                draft.validSuggestionsByPR.push(
+                    ...prLevelSuggestions.map((s) => ({
+                        id: crypto.randomUUID(),
+                        // Kept on the record, not only in the text: the
+                        // repeat check of the next round compares a finding
+                        // with the comments on the same file (#2420).
+                        ...(s.relevantFile && { relevantFile: s.relevantFile }),
+                        ...(s.repeatClaim && { repeatClaim: s.repeatClaim }),
+                        ...(s.repeatClaims && {
+                            repeatClaims: s.repeatClaims,
+                        }),
+                        // Any finding that named a file has to say WHERE,
+                        // since a PR-level comment carries no anchor of
+                        // its own — true whether it's fileAnchored
+                        // (explicitly out-of-hunk) or just missing a
+                        // line. Cite a line only when one is real
+                        // (`!s.relevantLinesStart`, same falsy check
+                        // `isPrLevelSuggestion` uses above): fabricating
+                        // `:1` for a finding that has no line — the
+                        // empty/unparseable-patch case — would point at
+                        // a line that need not exist in the diff at all.
+                        suggestionContent: s.relevantFile
+                            ? cite(s, s.suggestionContent || '')
+                            : s.suggestionContent || '',
+                        oneSentenceSummary: s.oneSentenceSummary || '',
+                        fullExplanation: s.relevantFile
+                            ? cite(
+                                  s,
+                                  s.fullExplanation ||
+                                      s.suggestionContent ||
+                                      '',
+                              )
+                            : s.fullExplanation,
+                        label: (s.label as any) || 'kody_rules',
+                        severity: this.normalizeSeverity(
+                            s.severity,
+                        ) as SeverityLevel,
+                        brokenKodyRulesIds: s.brokenKodyRulesIds,
+                        // A custom agent's finding keeps its agent: the
+                        // comment's tag, the agent's status line and its
+                        // decision history all read it from here.
+                        ...(s.customAgent && { customAgent: s.customAgent }),
+                        deliveryStatus: DeliveryStatus.NOT_SENT,
+                    })),
+                );
+            }
+
+            if (singleComments.prLevel.length > 0) {
+                if (!draft.validSuggestionsByPR) {
+                    draft.validSuggestionsByPR = [];
+                }
+                draft.validSuggestionsByPR.push(...singleComments.prLevel);
+                draft.singleCommentFindings = singleComments.grouped;
+            }
+
+            draft.dedupTrace = dedupTrace;
+            // File-level only: CreateFileCommentsStage posts every entry as
+            // a line comment, and the PR-level ones are already delivered
+            // through validSuggestionsByPR above.
+            draft.validSuggestions = fileLevelSuggestions;
+            draft.discardedSuggestions = allDiscarded;
+        });
     }
 
     /**
@@ -2209,6 +2732,11 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             teamId?: string;
             prNumber?: number;
         } = {},
+        /**
+         * Files this PR changes, without the ignored ones. Only these reach the
+         * PR-level routing below, so only these may skip the diff snap.
+         */
+        prChangedFileNames: ReadonlySet<string> = new Set(),
     ): Partial<CodeSuggestion>[] {
         // Snap suggestion line numbers to valid diff ranges before passing downstream.
         // GitHub rejects inline comments on lines that aren't part of the diff.
@@ -2241,6 +2769,23 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                     return null;
                 }
                 if (!file) return s;
+
+                // A Kody Rule finding that names a file this PR changes without
+                // citing lines is a PR-level finding by intent — see
+                // `isPrLevelSuggestion` below. Snapping it to the file's first
+                // hunk here turned a rule about the PR itself into an inline
+                // comment on an unrelated changed line (#2420). The snap is
+                // kept for ignored files: they never reach that routing map,
+                // so leaving them line-less would produce a broken inline
+                // comment instead of a PR-level one.
+                if (
+                    s.label === 'kody_rules' &&
+                    !s.relevantLinesStart &&
+                    prChangedFileNames.has(s.relevantFile)
+                ) {
+                    return s;
+                }
+
                 const validRanges = extractValidDiffLines(file.patch);
                 const snapped = snapLinesToDiff(s, validRanges);
                 if (snapped === null) {
@@ -2444,6 +2989,13 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 deliveryStatus: DeliveryStatus.NOT_SENT,
             });
         }
+        for (const s of repeatCheck.reversals) {
+            allDiscarded.push({
+                ...s,
+                priorityStatus: PriorityStatus.DISCARDED_BY_REVERSAL,
+                deliveryStatus: DeliveryStatus.NOT_SENT,
+            });
+        }
         for (const s of repeatCheck.withheld) {
             allDiscarded.push({
                 ...s,
@@ -2603,6 +3155,34 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             };
         }
 
+        return {
+            deduped: await this.crossDedupStreams(
+                dedupedNonRules,
+                kodyRulesForDedup,
+                prNumber,
+                context,
+                telemetryMeta,
+            ),
+            dedupTrace,
+        };
+    }
+
+    /**
+     * The non-rule findings against the Kody Rule findings: a native finding
+     * a rule finding describes yields to the rule, and a rule finding a custom
+     * agent's describes yields to the agent's. Run after each stream's own
+     * dedup; an Ultra review runs it again once its models are merged.
+     */
+    async crossDedupStreams(
+        nonRules: Partial<CodeSuggestion>[],
+        kodyRulesForDedup: Partial<CodeSuggestion>[],
+        prNumber: number,
+        context: CodeReviewPipelineContext,
+        telemetryMeta: LangfuseTelemetryMetadata | undefined,
+        /** Once it fires, no further model call starts. */
+        signal?: AbortSignal,
+    ): Promise<Partial<CodeSuggestion>[]> {
+        let dedupedNonRules = nonRules;
         // Cross-stream dedup (PR #1527 follow-up): a file-scope Kody Rule and
         // an AI suggestion can flag the same issue on the same file. They are
         // deduped in separate streams above, so both survive. Absorb the
@@ -2618,6 +3198,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                     prNumber,
                     context.codeReviewConfig?.byokConfig,
                     telemetryMeta,
+                    signal,
                 ),
             );
             dedupedNonRules = dedupedNonRules.filter(
@@ -2646,6 +3227,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                         prNumber,
                         context.codeReviewConfig?.byokConfig,
                         telemetryMeta,
+                        signal,
                     );
             } catch (crossErr) {
                 this.logger.warn({
@@ -2656,10 +3238,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             }
         }
 
-        return {
-            deduped: [...dedupedNonRules, ...keptKodyRules],
-            dedupTrace,
-        };
+        return [...dedupedNonRules, ...keptKodyRules];
     }
 
     /**
@@ -2949,6 +3528,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
     ): Promise<{
         kept: Partial<CodeSuggestion>[];
         repeats: Partial<CodeSuggestion>[];
+        reversals: Partial<CodeSuggestion>[];
         withheld: Partial<CodeSuggestion>[];
         history: readonly PrDecisionRecord[] | undefined;
     }> {
@@ -2956,7 +3536,13 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
         let history: readonly PrDecisionRecord[] | undefined =
             context.previousDecisions;
         if (!history?.length || !findings.length) {
-            return { kept: findings, repeats: [], withheld: [], history };
+            return {
+                kept: findings,
+                repeats: [],
+                reversals: [],
+                withheld: [],
+                history,
+            };
         }
 
         const repositoryFullName =
@@ -2987,6 +3573,8 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             }
         }
 
+        history = await this.markAnsweredThreads(context, history);
+
         const ruleTitleByUuid = new Map<string, string>();
         for (const [uuid, rule] of kodyRulesById) {
             if (rule.title) ruleTitleByUuid.set(uuid, rule.title);
@@ -3005,13 +3593,31 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             }
         }
 
+        const answeredRepeats = result.repeats.filter(
+            (r) => r.earlier.answered,
+        ).length;
         this.logger.log({
-            message: `[REPEAT-CHECK] PR#${prNumber}: ${result.repeats.length} repeats, ${result.withheld.length} withheld without a verdict, ${result.kept.length} kept, ${result.revisions.length} linked revisions (history ${history.length}, model ${result.model})`,
+            message: `[REPEAT-CHECK] PR#${prNumber}: ${result.repeats.length} repeats (${answeredRepeats} of answered threads), ${result.reversals.length} reversals, ${result.withheld.length} withheld without a verdict, ${result.kept.length} kept, ${result.revisions.length} linked revisions (history ${history.length}, model ${result.model} in ${result.durationMs} ms, slowest call ${result.slowestCallMs} ms)`,
             context: this.stageName,
             metadata: {
                 organizationId: context.organizationAndTeamData?.organizationId,
                 prNumber,
                 teamId: context.organizationAndTeamData.teamId,
+                durationMs: result.durationMs,
+                slowestCallMs: result.slowestCallMs,
+                discarded: {
+                    reversesEarlier: result.reversals.length,
+                    answeredThread: answeredRepeats,
+                    repeat: result.repeats.length - answeredRepeats,
+                    noVerdict: result.withheld.length,
+                },
+                reversals: result.reversals.map((r) => ({
+                    file: r.finding.relevantFile,
+                    line: r.finding.relevantLinesStart,
+                    label: r.finding.label,
+                    earlierId: r.earlier.suggestionId,
+                    earlierOutcome: r.earlier.outcome,
+                })),
                 withheld: result.withheld.map((finding) => ({
                     file: finding.relevantFile,
                     line: finding.relevantLinesStart,
@@ -3028,12 +3634,64 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             },
         });
 
+        if (result.withheld.length) {
+            // A spike of findings dropped unjudged means the check is failing.
+            this.logger.warn({
+                message: `[REPEAT-CHECK] PR#${prNumber}: ${result.withheld.length} finding(s) discarded without a verdict`,
+                context: this.stageName,
+                metadata: {
+                    organizationId:
+                        context.organizationAndTeamData?.organizationId,
+                    teamId: context.organizationAndTeamData.teamId,
+                    prNumber,
+                    noVerdict: result.withheld.length,
+                },
+            });
+        }
+
         return {
             kept: result.kept,
             repeats: result.repeats.map((r) => r.finding),
+            reversals: result.reversals.map((r) => r.finding),
             withheld: result.withheld,
             history,
         };
+    }
+
+    /**
+     * #2676: a comment whose thread got a reply is a point already answered.
+     * Read from the host now, not stored from the reply webhook, which races
+     * the next round. Without an answer from the host the history stays as
+     * loaded.
+     */
+    private async markAnsweredThreads(
+        context: CodeReviewPipelineContext,
+        history: readonly PrDecisionRecord[],
+    ): Promise<readonly PrDecisionRecord[]> {
+        if (!history.some((earlier) => earlier.commentId)) return history;
+        const answered =
+            await this.codeManagementService?.getAnsweredReviewThreadRootIds?.(
+                {
+                    organizationAndTeamData: context.organizationAndTeamData,
+                    repository: context.repository,
+                    prNumber: context.pullRequest?.number,
+                },
+                context.platformType,
+            );
+        if (!answered?.size) return history;
+        // The host answers for file threads only: GitHub posts a PR-level
+        // finding as an issue comment, with no thread, and Azure stores it by
+        // its id inside the thread, 1 in every thread.
+        const fileLevelOnly =
+            context.platformType === PlatformType.AZURE_REPOS ||
+            context.platformType === PlatformType.GITHUB;
+        return history.map((earlier) =>
+            earlier.commentId &&
+            answered.has(earlier.commentId) &&
+            !(fileLevelOnly && !earlier.relevantFile)
+                ? { ...earlier, answered: true }
+                : earlier,
+        );
     }
 
     /**
@@ -3052,6 +3710,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
         prNumber: number,
         byokConfig?: NormalizedModel,
         telemetryMeta?: LangfuseTelemetryMetadata,
+        signal?: AbortSignal,
     ): Promise<Partial<CodeSuggestion>[]> {
         const fileScopedRules = kodyRules.filter((r) => !!r.relevantFile);
         if (!suggestions.length || !fileScopedRules.length) {
@@ -3079,6 +3738,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 if (rule.relevantFile !== s.relevantFile) {
                     continue;
                 }
+                signal?.throwIfAborted();
                 const decision = await this.resolveDedupMerge(
                     s,
                     rule,
@@ -3127,6 +3787,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
         prNumber: number,
         resolvedSlot?: NormalizedModel,
         telemetryMeta?: LangfuseTelemetryMetadata,
+        signal?: AbortSignal,
     ): Promise<{
         suggestions: Partial<CodeSuggestion>[];
         trace: DedupTraceSummary;
@@ -3137,6 +3798,7 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
             prNumber,
             resolvedSlot,
             telemetryMeta,
+            signal,
         );
     }
 
@@ -3179,7 +3841,11 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
         prNumber: number | undefined,
         repositoryId: string | undefined,
         customAgentNames?: ReadonlyMap<string, string>,
+        /** An Ultra model's run: its entries keyed and labeled apart. */
+        tag?: AgentTimelineTag,
     ): (event: AgentProgressEvent) => void {
+        const tagged = (label: string) =>
+            tag ? `${label} · ${tag.label}` : label;
         // Track accumulated tool calls per agent for the final entry
         const agentToolCalls = new Map<
             string,
@@ -3195,14 +3861,23 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                     await this.automationExecutionService.updateCodeReview(
                         filter,
                         { status: AutomationStatus.IN_PROGRESS },
-                        label,
-                        SPECIALISTS_STAGE_NAME,
-                        metadata,
+                        tagged(label),
+                        tag
+                            ? `${SPECIALISTS_STAGE_NAME}::${tag.key}`
+                            : SPECIALISTS_STAGE_NAME,
+                        { ...metadata, label: tagged(label) },
                     );
                 return result?.stageLog?.uuid;
             },
             update: (uuid, data) =>
-                this.automationExecutionService.updateStageLog(uuid, data),
+                this.automationExecutionService.updateStageLog(uuid, {
+                    ...data,
+                    message: tagged(data.message),
+                    metadata: {
+                        ...data.metadata,
+                        label: tagged(String(data.metadata?.label ?? '')),
+                    },
+                }),
         });
 
         return (event: AgentProgressEvent) => {
@@ -3212,8 +3887,12 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 }
                 return;
             }
-            const stageName = this.getAgentStageName(event);
-            const label = this.formatAgentLabel(event, customAgentNames);
+            const stageName = tag
+                ? `${this.getAgentStageName(event)}::${tag.key}`
+                : this.getAgentStageName(event);
+            const label = tagged(
+                this.formatAgentLabel(event, customAgentNames),
+            );
 
             // Fire-and-forget — don't block the agent loop
             this.writeAgentTrace(
@@ -3521,6 +4200,51 @@ export class AgentReviewStage extends BasePipelineStage<CodeReviewPipelineContex
                 },
             });
             return false;
+        }
+    }
+
+    /** The call graph of the changed files, read from the PR's checkout. */
+    private async buildCallGraph(
+        context: CodeReviewPipelineContext,
+    ): Promise<CallGraphBuild> {
+        const changedFiles = context.changedFiles ?? [];
+        try {
+            if (!context.sandboxHandle?.run) {
+                return { callGraph: '', failed: false };
+            }
+            const repo = await this.repositoryService.findByExternalId(
+                context.platformType,
+                String(context.repository?.id || ''),
+            );
+            const baseBranch =
+                context.sandboxHandle?.baseBranch ||
+                context.pullRequest?.base?.ref ||
+                context.repository?.defaultBranch;
+            const callGraph =
+                repo?.astGraphStatus === AstGraphStatus.READY
+                    ? await this.graphContext.generateContext(
+                          context.sandboxHandle,
+                          changedFiles,
+                          repo.uuid,
+                          baseBranch,
+                      )
+                    : await this.graphContext.generateContextLegacy(
+                          context.sandboxHandle,
+                          changedFiles,
+                          baseBranch,
+                      );
+            return { callGraph, failed: false };
+        } catch (err) {
+            this.logger.warn({
+                message: `[AGENT] Call graph failed for PR#${context.pullRequest?.number}, proceeding without it`,
+                context: this.stageName,
+                error: err,
+                metadata: {
+                    sandboxType: context.sandboxHandle?.type,
+                    hasSandbox: !!context.sandboxHandle?.run,
+                },
+            });
+            return { callGraph: '', failed: true };
         }
     }
 

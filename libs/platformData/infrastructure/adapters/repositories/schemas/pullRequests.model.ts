@@ -11,13 +11,18 @@ import {
 import { ReviewModeResponse } from '@libs/core/infrastructure/config/types/general/codeReview.type';
 import { CoreDocument } from '@libs/core/infrastructure/repositories/model/mongodb';
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
+import { RELEASE_INDEX } from '@libs/core/infrastructure/database/mongo/release-indexes/release-index-definitions';
 
 @Schema({
     collection: 'pullRequests',
     timestamps: true,
-    autoIndex: true,
 })
 export class PullRequestsModel extends CoreDocument {
+    /** Set by mongoose (`timestamps: true`); declared so filters, sorts and
+     *  writes that name them type-check. Emits nothing. */
+    declare createdAt?: Date;
+    declare updatedAt?: Date;
+
     @Prop({ type: Object, required: false, default: null })
     public approvalReasonDeliveryFailure?: IApprovalReasonDeliveryFailure | null;
 
@@ -119,6 +124,7 @@ export class PullRequestsModel extends CoreDocument {
             };
             priorityStatus: PriorityStatus;
             deliveryStatus: DeliveryStatus;
+            executionId?: string;
             brokenKodyRulesIds?: string[];
             implementationStatus: {
                 type: string;
@@ -131,6 +137,15 @@ export class PullRequestsModel extends CoreDocument {
             };
             // The last implementation check that looked at the suggestion.
             implementationCheck?: ImplementationCheckRecord;
+            // The custom agent that made the finding (#2172).
+            customAgent?: {
+                id: string;
+                name: string;
+                color?: string;
+            };
+            // PR-level suggestion that delivered it, for a `single-comment`
+            // agent: the finding has no comment of its own (#2964).
+            singleCommentId?: string;
             comment: {
                 id: number;
                 pullRequestReviewId: number;
@@ -190,6 +205,9 @@ export class PullRequestsModel extends CoreDocument {
     @Prop({ type: Array, required: false })
     public prLevelSuggestions: Array<{
         id: string;
+        relevantFile?: string;
+        repeatClaim?: string;
+        repeatClaims?: Array<{ file: string; claim: string }>;
         suggestionContent: string;
         fullExplanation?: string;
         oneSentenceSummary: string;
@@ -198,6 +216,7 @@ export class PullRequestsModel extends CoreDocument {
         brokenKodyRulesIds?: string[];
         priorityStatus?: PriorityStatus;
         deliveryStatus: DeliveryStatus;
+        executionId?: string;
         comment?: {
             id: number;
             pullRequestReviewId: number;
@@ -312,9 +331,10 @@ PullRequestsSchema.index(
 // Without this the match was a collection scan that grew with the org. Leading
 // on organizationId (equality) then the open-state fields keeps it index-bound.
 // Create with `{ background: true }` on large prod collections.
+// Defined in release-index-definitions.ts, which the index migration builds too.
 PullRequestsSchema.index(
-    { 'organizationId': 1, 'user.id': 1, 'createdAt': -1 },
-    { name: 'idx_org_user_id_createdAt_for_seat_labels' },
+    RELEASE_INDEX.pullRequestsBySeatAuthor.key,
+    RELEASE_INDEX.pullRequestsBySeatAuthor.options,
 );
 
 PullRequestsSchema.index(

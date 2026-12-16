@@ -77,7 +77,7 @@ import {
     useKodusCreditBalance,
 } from "../_hooks/use-kodus-credit-balance";
 import type { BYOKConfig, BYOKConnectInput } from "../_types";
-import { maskKey } from "../_utils";
+import { maskKey, visibleModelLabels } from "../_utils";
 
 const ENDPOINT_NEEDS_KEY_MESSAGE =
     "No key is stored for this endpoint — paste its API key.";
@@ -419,7 +419,8 @@ export function ByokManualPageClient({
     // Title label: derive from the id — so the header reads "Edit Kimi K2.6" /
     // "Edit Deepseek V4 Pro", never a raw id.
     const editLabel = existingConfig?.model
-        ? formatModelLabel(existingConfig.model)
+        ? (visibleModelLabels(existing).get(editModelId ?? "") ??
+          formatModelLabel(existingConfig.model))
         : "";
     const codexAccessToken = form.watch("codexAccessToken");
     const codexRefreshToken = form.watch("codexRefreshToken");
@@ -1116,6 +1117,7 @@ export function ByokManualPageClient({
                                                             : undefined
                                                     }
                                                     lockedInUse={modelInUse}
+                                                    lockedLabel={editLabel}
                                                 />
                                             </Suspense>
                                         </ErrorBoundary>

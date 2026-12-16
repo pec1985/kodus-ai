@@ -25,6 +25,54 @@ describe('PipelineExecutor', () => {
         } as any;
     });
 
+    it('marks the job as past the pipeline once it ends, for the stall watchdog', async () => {
+        const { runActivity, activitySnapshot } =
+            await import('@libs/core/infrastructure/activity/activity-registry');
+        const context: PipelineContext = {
+            statusInfo: { status: AutomationStatus.IN_PROGRESS },
+            errors: [],
+        } as any;
+        mockStage.execute.mockResolvedValue(context);
+        let after: ReturnType<typeof activitySnapshot> = [];
+        await runActivity('job', {}, async () => {
+            await executor.execute(context, [mockStage], 'TestPipeline');
+            after = activitySnapshot();
+        });
+        expect(after[0].stage).toBe('after TestPipeline');
+    });
+
+    it("logs the previous run's id, never its stored decisions or the model's text", async () => {
+        const context: PipelineContext = {
+            statusInfo: { status: AutomationStatus.IN_PROGRESS },
+            errors: [],
+            pipelineMetadata: {
+                lastExecution: {
+                    uuid: 'run-1',
+                    dataExecution: {
+                        approvalDecision: {
+                            policies: [{ rationale: 'MODEL-JUSTIFICATION' }],
+                        },
+                    },
+                },
+            },
+        } as any;
+        mockStage.execute.mockResolvedValue(context);
+        const log = jest
+            .spyOn((executor as any).logger, 'log')
+            .mockImplementation(() => undefined);
+
+        await executor.execute(context, [mockStage], 'TestPipeline');
+
+        expect(log).toHaveBeenCalledTimes(3);
+        const logged = JSON.stringify(log.mock.calls);
+        expect(logged).not.toContain('MODEL-JUSTIFICATION');
+        expect(logged).toContain('run-1');
+        // The context itself still carries the whole previous run.
+        expect(
+            (context as any).pipelineMetadata.lastExecution.dataExecution,
+        ).toBeDefined();
+    });
+
     it('should notify observer on stage start and finish', async () => {
         const context: PipelineContext = {
             statusInfo: { status: AutomationStatus.IN_PROGRESS },
@@ -159,14 +207,13 @@ describe('PipelineExecutor', () => {
             const stageB = makeStage('StageB');
             const stageC = makeStage('StageC');
 
-            const result = await executor.execute(
-                context,
-                [stageA, stageB, stageC],
-            );
+            const result = await executor.execute(context, [
+                stageA,
+                stageB,
+                stageC,
+            ]);
 
-            expect(result.statusInfo.status).toBe(
-                AutomationStatus.IN_PROGRESS,
-            );
+            expect(result.statusInfo.status).toBe(AutomationStatus.IN_PROGRESS);
         });
 
         it('bypasses multiple named stages in one run', async () => {

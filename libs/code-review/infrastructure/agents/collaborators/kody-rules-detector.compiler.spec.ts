@@ -7,6 +7,7 @@ import {
     buildDetectorCandidates,
     normalizeDetectorExtensions,
     detectorAppliesToFile,
+    makeLLMRunCompiler,
 } from './kody-rules-detector.compiler';
 
 const rule = (over: any = {}): any => ({
@@ -244,6 +245,57 @@ describe('runDetector — review-time regex over added lines', () => {
         ]);
         expect(hits).toHaveLength(0);
     });
+
+    it('stops a detector that runs past its review budget and says so', () => {
+        let t = 0;
+        const onBudgetExceeded = jest.fn();
+        const hits = runDetector(
+            plan,
+            [
+                {
+                    filename: 'a.ts',
+                    patchWithLinesStr: '1 +console.log(1)\n2 +console.log(2)',
+                },
+                { filename: 'b.ts', patchWithLinesStr: '1 +console.log(3)' },
+            ],
+            { budgetMs: 100, now: () => (t += 60), onBudgetExceeded },
+        );
+        // Clock reads: start 60, line 1 -> 120 (60ms), line 2 -> 180 (120ms):
+        // over budget after line 2, so b.ts is never reached.
+        expect(hits.map((h) => h.code)).toEqual([
+            'console.log(1)',
+            'console.log(2)',
+        ]);
+        expect(onBudgetExceeded).toHaveBeenCalledWith({
+            elapsedMs: 120,
+            linesChecked: 2,
+            filesLeft: 1,
+        });
+    });
+
+    it('bounds the review time of the polynomial detector shipped in prod', () => {
+        // A compiled detector that passed isDetectorRegexSafe (no nested
+        // quantifier) yet is cubic on long punctuation-heavy lines.
+        const slow: DetectorPlan = {
+            type: 'regex',
+            pattern:
+                '\\.[^a-z0-9].*[^a-z0-9][^/]*g[^u]|\\.[^a-z0-9].*[^a-z0-9][^/]*g\\s*[,)]',
+        };
+        const line = `1 +${'. '.repeat(900)}`;
+        const started = Date.now();
+        const onBudgetExceeded = jest.fn();
+        runDetector(
+            slow,
+            Array.from({ length: 20 }, (_, i) => ({
+                filename: `f${i}.md`,
+                patchWithLinesStr: Array(20).fill(line).join('\n'),
+            })),
+            { onBudgetExceeded },
+        );
+        expect(onBudgetExceeded).toHaveBeenCalledTimes(1);
+        // 400 such lines take minutes unbounded; the budget cuts it short.
+        expect(Date.now() - started).toBeLessThan(5_000);
+    });
 });
 
 // A valid D payload the strict models emit; the json_object-fallback models
@@ -351,6 +403,37 @@ describe('#1831 — a detector cannot publish, and cannot leave its language', (
         );
         expect(res.declineReason).toBe('cosmetic');
     });
+
+    it.each([
+        [{ pattern: ';\\s*$' }, null, 'cosmetic'],
+        [{ pattern: ';\\s*$', cosmetic: false }, ';\\s*$', undefined],
+    ])(
+        'AC: a rule mentioning formatting arms only on an explicit non-cosmetic verdict (%j)',
+        async (answer, pattern, declineReason) => {
+            // The template answer for a mechanical rule carries no `cosmetic` key.
+            const call = jest.fn().mockResolvedValue({
+                mechanical: true,
+                ...answer,
+            });
+            const res = await compileRuleDetector(
+                {
+                    uuid: 'x',
+                    title: 'Team style rule',
+                    rule: 'Statements in our Ruby services must not end with semicolons.',
+                    examples: [
+                        { snippet: 'x = 1;', isCorrect: false },
+                        { snippet: 'x = 1', isCorrect: true },
+                    ],
+                } as any,
+                makeLLMRunCompiler(call),
+            );
+            expect(call.mock.calls[0][0].user.split('\n').at(-1)).toBe(
+                'This rule mentions formatting. Include "cosmetic": true for formatting or "cosmetic": false for a substantive rule.',
+            );
+            expect(res.detector?.pattern ?? null).toBe(pattern);
+            expect(res.declineReason).toBe(declineReason);
+        },
+    );
 
     it('AC: a rule whose text names a language produces no candidate on another language', () => {
         // Layer 2. The exact regression the issue asks for: the Ruby semicolon

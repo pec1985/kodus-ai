@@ -40,13 +40,51 @@ describe('startStallWatchdog (real worker thread)', () => {
      * it began after that moment (minus a tick or two of slack: its start is
      * the last tick before the gap).
      */
-    const arm = async () => {
+    /** Every report of the current watchdog, ours or not, with when it came. */
+    let seen: Array<{ r: StallReport; at: number }> = [];
+    /**
+     * Also waits for the watchdog to be idle: a stall of the test process
+     * before arming (a starved CI runner, the worker thread starting) can
+     * hold the capture slot, and a stall provoked while the slot is busy is
+     * reported `not-captured` instead of being captured. Idle: every stall
+     * seen has its recovery, and nothing was reported for a while.
+     */
+    const arm = async ({ quietMs = 1_500, maxWaitMs = 10_000 } = {}) => {
+        const armStart = Date.now();
+        const deadline = armStart + maxWaitMs;
+        while (Date.now() < deadline) {
+            const open = seen.some(
+                ({ r }) =>
+                    r.kind === 'stall' &&
+                    !seen.some(
+                        (o) =>
+                            o.r.kind === 'recovered' &&
+                            o.r.startedAt === r.startedAt,
+                    ),
+            );
+            // Silence counts from the start of arm(): a capture still in
+            // flight has not reported anything yet.
+            const last = Math.max(
+                armStart,
+                seen.length ? seen[seen.length - 1].at : 0,
+            );
+            if (!open && Date.now() - last >= quietMs) break;
+            await settle(100);
+        }
         await settle(200);
         armedAt = Date.now();
     };
     const ours = (startedAt?: number) => (startedAt ?? 0) >= armedAt - 50;
-    const keep = (reports: StallReport[]) => (r: StallReport) => {
-        if (ours(r.startedAt)) reports.push(r);
+    // Each watchdog gets its own `seen`: a test that starts several in turn
+    // must not wait on a stall of one already stopped (its recovery never
+    // comes).
+    const keep = (reports: StallReport[]) => {
+        const mine: Array<{ r: StallReport; at: number }> = [];
+        seen = mine;
+        return (r: StallReport) => {
+            mine.push({ r, at: Date.now() });
+            if (ours(r.startedAt)) reports.push(r);
+        };
     };
     const ourFail = (h: { path: string; body: string }) =>
         h.path.endsWith('/fail') && ours(JSON.parse(h.body).context?.startedAt);
@@ -57,6 +95,7 @@ describe('startStallWatchdog (real worker thread)', () => {
 
     afterEach(() => {
         armedAt = Number.POSITIVE_INFINITY;
+        seen = [];
         stop?.();
         stop = undefined;
         jest.clearAllMocks();
@@ -178,6 +217,8 @@ describe('startStallWatchdog (real worker thread)', () => {
                 maxCapturesPerStall: 1,
                 heartbeatUrl: `http://127.0.0.1:${port}/api/v1/heartbeat/tok`,
                 pingIntervalMs: 0,
+                // Alert on the first report: these stalls are short.
+                alertMs: 1,
                 writeFd: null,
                 identity: { role: 'test', instanceId: 'ip-test' },
                 onReport: keep(reports),
@@ -192,7 +233,18 @@ describe('startStallWatchdog (real worker thread)', () => {
         server.close();
 
         const payload = JSON.parse(fail.body);
-        expect(payload.message).toContain('burnCpuInATightLoopForTest');
+        const stall = reports.find((r) => r.kind === 'stall');
+        if (stall?.stackUnavailable === undefined) {
+            expect(payload.message).toContain('burnCpuInATightLoopForTest');
+        } else {
+            // Late inspector answer in a long in-band Jest run (see the first
+            // test): the alert must say the place is unknown, never name
+            // code that ran after the stall.
+            expect(['answered-late', 'ended-before-read']).toContain(
+                stall.stackUnavailable,
+            );
+            expect(payload.message).not.toContain('burnCpuInATightLoopForTest');
+        }
         expect(payload.message).toContain('instanceId=ip-test');
         expect(payload.context.monitor).toBe('worker_stall');
         // No healthy ping configured (pingIntervalMs: 0).
@@ -224,6 +276,8 @@ describe('startStallWatchdog (real worker thread)', () => {
                 maxCapturesPerStall: 1,
                 heartbeatUrl: `http://127.0.0.1:${port}/api/v1/heartbeat/tok`,
                 pingIntervalMs: 0,
+                // Alert on the first report: these stalls are short.
+                alertMs: 1,
                 writeFd: null,
                 identity: { role: 'test' },
                 onReport: keep(reports),
@@ -233,26 +287,70 @@ describe('startStallWatchdog (real worker thread)', () => {
         await settle(200);
 
         // The inspector cannot interrupt a synchronous native call: the
-        // main thread answers only after it returns.
-        await arm();
+        // main thread answers only after it returns. This needs the capture
+        // slot free: a capture still in flight for an earlier stall (up to
+        // the 5s inspector bound plus the profile) would leave this stall
+        // `not-captured`, so wait out a full capture of silence first.
+        await arm({ quietMs: 6_000, maxWaitMs: 20_000 });
+        const provokedAt = Date.now();
         execSync('sleep 2');
 
-        const fail = await waitFor(() => hits.find(ourFail), 15_000);
+        // The stall this test provoked is the one that began with execSync.
+        // On a slow runner a second stall can follow it (the main thread
+        // catching up), and its report or alert can arrive first; the
+        // provoked one's report waits for the inspector, which answers only
+        // after execSync returns. So both are picked by start, not by order.
+        const provoked = (startedAt?: number) =>
+            startedAt !== undefined &&
+            startedAt >= provokedAt - 100 &&
+            startedAt <= provokedAt + 400;
+        const stall = await waitFor(
+            () =>
+                reports.find(
+                    (r) => r.kind === 'stall' && provoked(r.startedAt),
+                ),
+            20_000,
+        );
+        const fail = await waitFor(
+            () =>
+                hits.find(
+                    (h) =>
+                        ourFail(h) &&
+                        JSON.parse(h.body).context?.startedAt ===
+                            stall.startedAt,
+                ),
+            15_000,
+        );
         server.close();
 
-        const stall = reports.find((r) => r.kind === 'stall');
         expect(stall?.stalledMs).toBeGreaterThanOrEqual(400);
         // The inspector only got an answer after execSync returned: neither
         // the stack nor the profile it would carry is the stall, so neither
         // is used, and the alert says why instead of naming this file.
         const message = JSON.parse(fail.body).message as string;
+        if (stall?.stackUnavailable !== 'answered-late') {
+            // What held the capture slot, for the next CI failure.
+            console.log(
+                'stall-watchdog spec: reports of this watchdog',
+                JSON.stringify(
+                    seen.map(({ r, at }) => ({
+                        at,
+                        kind: r.kind,
+                        startedAt: r.startedAt,
+                        stalledMs: r.stalledMs,
+                        stackUnavailable: r.stackUnavailable,
+                    })),
+                ),
+                { armedAt, provokedAt },
+            );
+        }
         expect(stall?.stack).toBeNull();
         expect(stall?.hottest).toBeUndefined();
         expect(stall?.stackUnavailable).toBe('answered-late');
         expect(message).toContain('could not interrupt');
         expect(message).not.toContain('stall-watchdog.spec');
         expect(message).toContain('stalled');
-    });
+    }, 60_000);
     it('closes a stall that recovers during its capture, so the next stall gets its own report', async () => {
         const reports: StallReport[] = [];
         stop = startStallWatchdog(
@@ -460,6 +558,184 @@ describe('startStallWatchdog (real worker thread)', () => {
         expect(stall.stack).toBeNull();
         expect(stall.inspectorAnswerMs!).toBeGreaterThan(1_000);
         expect(stall.location).not.toContain('burnCpuInATightLoopForTest');
+    });
+    it('offers the pause it read in time as unverifiedStack when only the profiler was late, never as the location', async () => {
+        const { execSync } = await import('child_process');
+        const reports: StallReport[] = [];
+        stop = startStallWatchdog(
+            {
+                thresholdMs: 400,
+                checkIntervalMs: 50,
+                tickIntervalMs: 20,
+                profileMs: 200,
+                maxCapturesPerStall: 1,
+                // High enough that even a slow in-band CI inspector reads
+                // the pause in time, while the native call below holds the
+                // profiler start well past it: the verdict is deterministic.
+                lateAnswerMs: 8_000,
+                writeFd: null,
+                identity: { role: 'test' },
+                onReport: keep(reports),
+            },
+            logger,
+        );
+        await settle(200);
+
+        await arm();
+        // The native call holds the profiler start past lateAnswerMs; the
+        // pause then lands, in time and without a tick, in the JavaScript
+        // that follows.
+        execSync('sleep 10');
+        burnCpuInATightLoopForTest(8_000);
+
+        const stall = await waitFor(
+            () => reports.find((r) => r.kind === 'stall'),
+            25_000,
+        );
+        expect(stall.profilerAnswerMs!).toBeGreaterThan(8_000);
+        expect(stall.inspectorAnswerMs!).toBeLessThanOrEqual(8_000);
+        expect(stall.stack).toBeNull();
+        expect(stall.stackUnavailable).toBe('answered-late');
+        expect(stall.location).not.toContain('burnCpuInATightLoopForTest');
+        // Offered as a lead, which here names the code after the native
+        // call: that is why it is not the location.
+        expect(stall.unverifiedStack?.[0]?.fn).toBe(
+            'burnCpuInATightLoopForTest',
+        );
+    }, 60_000);
+    it('warns every stall at its first report and alerts critical only past alertMs, once each', async () => {
+        const http = await import('http');
+        const hits: { path: string; body: string }[] = [];
+        const server = http.createServer((req, res) => {
+            let body = '';
+            req.on('data', (c) => (body += c));
+            req.on('end', () => {
+                hits.push({ path: req.url ?? '', body });
+                res.end('ok');
+            });
+        });
+        await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+        const { port } = server.address() as { port: number };
+        const reports: StallReport[] = [];
+        stop = startStallWatchdog(
+            {
+                thresholdMs: 400,
+                checkIntervalMs: 50,
+                tickIntervalMs: 20,
+                profileMs: 0,
+                maxCapturesPerStall: 1,
+                alertMs: 2_500,
+                heartbeatUrl: `http://127.0.0.1:${port}/api/v1/heartbeat/critical`,
+                warnHeartbeatUrl: `http://127.0.0.1:${port}/api/v1/heartbeat/warn`,
+                pingIntervalMs: 0,
+                writeFd: null,
+                identity: { role: 'test' },
+                onReport: keep(reports),
+            },
+            logger,
+        );
+        await settle(200);
+        const failsFor = (which: string, startedAt?: number) =>
+            hits.filter(
+                (h) =>
+                    h.path === `/api/v1/heartbeat/${which}/fail` &&
+                    JSON.parse(h.body).context?.startedAt === startedAt,
+            );
+
+        // Short: warned, not alerted critical.
+        await arm();
+        burnCpuInATightLoopForTest(1_200);
+        const short = await waitFor(() =>
+            reports.find((r) => r.kind === 'recovered'),
+        );
+        await waitFor(() => {
+            const f = failsFor('warn', short.startedAt);
+            return f.length ? f : undefined;
+        });
+        await settle(300);
+        expect(failsFor('warn', short.startedAt)).toHaveLength(1);
+        expect(failsFor('critical', short.startedAt)).toHaveLength(0);
+        expect(
+            JSON.parse(failsFor('warn', short.startedAt)[0].body).context.level,
+        ).toBe('warning');
+
+        // Long: warned once and alerted critical once.
+        await arm();
+        burnCpuInATightLoopForTest(4_500);
+        const long = await waitFor(
+            () =>
+                reports.find(
+                    (r) =>
+                        r.kind === 'recovered' &&
+                        r.startedAt !== short.startedAt,
+                ),
+            15_000,
+        );
+        const critical = await waitFor(() => {
+            const f = failsFor('critical', long.startedAt);
+            return f.length ? f : undefined;
+        });
+        await settle(300);
+        server.close();
+        expect(critical).toHaveLength(1);
+        expect(failsFor('warn', long.startedAt)).toHaveLength(1);
+        const context = JSON.parse(critical[0].body).context;
+        expect(context.level).toBe('critical');
+        expect(context.stalledMs).toBeGreaterThanOrEqual(2_500);
+    });
+    it('names the job, PR, stage and tool call that were running when the stall began', async () => {
+        const { runActivity, updateActivity, beginToolActivity } =
+            await import('@libs/core/infrastructure/activity/activity-registry');
+        const reports: StallReport[] = [];
+        stop = startStallWatchdog(
+            {
+                thresholdMs: 400,
+                checkIntervalMs: 50,
+                tickIntervalMs: 20,
+                profileMs: 0,
+                maxCapturesPerStall: 1,
+                writeFd: null,
+                identity: { role: 'test' },
+                onReport: keep(reports),
+            },
+            logger,
+        );
+        await settle(200);
+
+        await runActivity('job-77', { queue: 'code_review' }, async () => {
+            updateActivity({
+                stage: 'AgentReviewStage',
+                organizationId: 'org-1',
+                repository: 'acme/app',
+                prNumber: 8132,
+            });
+            const end = beginToolActivity('grep', 'pattern=foo path=.');
+            // The tool's own await: the snapshot leaves before the freeze.
+            await settle(100);
+            await arm();
+            burnCpuInATightLoopForTest(1_500);
+            end();
+        });
+
+        const stall = await waitFor(() =>
+            reports.find((r) => r.kind === 'stall'),
+        );
+        expect(stall.activeJobs).toEqual([
+            expect.objectContaining({
+                jobId: 'job-77',
+                queue: 'code_review',
+                stage: 'AgentReviewStage',
+                organizationId: 'org-1',
+                repository: 'acme/app',
+                prNumber: 8132,
+                tools: [
+                    expect.objectContaining({
+                        tool: 'grep',
+                        args: 'pattern=foo path=.',
+                    }),
+                ],
+            }),
+        ]);
     });
     it('treats a zero or invalid lateAnswerMs as the 1s default, so stacks are still trusted', async () => {
         for (const lateAnswerMs of [0, -1, Number.NaN]) {

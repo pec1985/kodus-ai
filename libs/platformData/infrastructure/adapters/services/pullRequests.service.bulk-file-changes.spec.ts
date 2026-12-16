@@ -140,6 +140,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
         changedFiles: any[];
         prioritized?: any[];
         unused?: any[];
+        onWriteErrors?: (count: number) => void;
     }): Promise<any> {
         return (service as any).handleExistingPullRequest(
             args.existingPR,
@@ -149,6 +150,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             args.prioritized ?? [],
             args.unused ?? [],
             stubOrg,
+            args.onWriteErrors,
         );
     }
 
@@ -266,8 +268,12 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             // (for new-c, new-d) + 1 addSuggestions inlined into the
             // new-d's `addFile` (suggestions array is part of the file
             // doc when it's brand new — no separate op needed).
-            expect(kinds.filter((k: string) => k === 'updateFile')).toHaveLength(2);
-            expect(kinds.filter((k: string) => k === 'addFile')).toHaveLength(2);
+            expect(
+                kinds.filter((k: string) => k === 'updateFile'),
+            ).toHaveLength(2);
+            expect(kinds.filter((k: string) => k === 'addFile')).toHaveLength(
+                2,
+            );
             expect(
                 kinds.filter((k: string) => k === 'addSuggestions'),
             ).toHaveLength(1);
@@ -281,13 +287,16 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
 
             // The new-d addFile must carry the suggestion inline.
             const newDOp = opsArg.find(
-                (op: any) => op.kind === 'addFile' && op.file.path === 'src/new-d.ts',
+                (op: any) =>
+                    op.kind === 'addFile' && op.file.path === 'src/new-d.ts',
             );
             expect(newDOp.file.suggestions).toHaveLength(1);
         });
 
         it('uses ObjectId-shaped file ids and UUID suggestion ids independently', async () => {
-            pullRequestsRepository.newSubDocumentId.mockReturnValue('file-subdocument-id');
+            pullRequestsRepository.newSubDocumentId.mockReturnValue(
+                'file-subdocument-id',
+            );
             pullRequestsRepository.newSuggestionId.mockReturnValue(
                 'suggestion-uuid',
             );
@@ -308,8 +317,12 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             const addFile = ops.find((op: any) => op.kind === 'addFile');
             expect(addFile.file.id).toBe('file-subdocument-id');
             expect(addFile.file.suggestions[0].id).toBe('suggestion-uuid');
-            expect(pullRequestsRepository.newSubDocumentId).toHaveBeenCalledTimes(1);
-            expect(pullRequestsRepository.newSuggestionId).toHaveBeenCalledTimes(1);
+            expect(
+                pullRequestsRepository.newSubDocumentId,
+            ).toHaveBeenCalledTimes(1);
+            expect(
+                pullRequestsRepository.newSuggestionId,
+            ).toHaveBeenCalledTimes(1);
         });
 
         it('writes totals from server-side aggregation, not from in-memory projection', async () => {
@@ -334,10 +347,9 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
                 changedFiles: [makeChangedFile('src/a.ts')],
             });
 
-            expect(pullRequestsRepository.computeFileTotals).toHaveBeenCalledWith(
-                'pr-uuid-2',
-                'org-1',
-            );
+            expect(
+                pullRequestsRepository.computeFileTotals,
+            ).toHaveBeenCalledWith('pr-uuid-2', 'org-1');
             const [, patch] = pullRequestsRepository.update.mock.calls[0];
             expect(patch.totalAdded).toBe(999);
             expect(patch.totalDeleted).toBe(111);
@@ -367,9 +379,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             expect(
                 pullRequestsRepository.addSuggestionToFile,
             ).not.toHaveBeenCalled();
-            expect(
-                pullRequestsRepository.updateFile,
-            ).not.toHaveBeenCalled();
+            expect(pullRequestsRepository.updateFile).not.toHaveBeenCalled();
             // The single final totals update is the only `update`
             // expected in the entire flow.
             expect(pullRequestsRepository.update).toHaveBeenCalledTimes(1);
@@ -404,9 +414,9 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             expect(
                 ops.filter((op: any) => op.kind === 'updateFile').length,
             ).toBe(100);
-            expect(
-                ops.filter((op: any) => op.kind === 'addFile').length,
-            ).toBe(400);
+            expect(ops.filter((op: any) => op.kind === 'addFile').length).toBe(
+                400,
+            );
         });
     });
 
@@ -503,9 +513,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
 
             const ops =
                 pullRequestsRepository.bulkApplyFileChanges.mock.calls[0][2];
-            const updateOps = ops.filter(
-                (op: any) => op.kind === 'updateFile',
-            );
+            const updateOps = ops.filter((op: any) => op.kind === 'updateFile');
             for (const op of updateOps) {
                 expect(op.fileId).toBeDefined();
                 expect(op.fileId).not.toBeNull();
@@ -529,9 +537,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
 
             const ops =
                 pullRequestsRepository.bulkApplyFileChanges.mock.calls[0][2];
-            const updateOps = ops.filter(
-                (op: any) => op.kind === 'updateFile',
-            );
+            const updateOps = ops.filter((op: any) => op.kind === 'updateFile');
             expect(updateOps).toHaveLength(1);
         });
 
@@ -556,7 +562,96 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             expect(ops[0].file.path).toBe('src/real.ts');
         });
 
-        it('does not call bulkApplyFileChanges when there are zero ops', async () => {
+        it('does not rewrite a file the push left as it was, but still adds its new suggestions', async () => {
+            const stored = makeExistingFile('src/same.ts', {
+                patch: '@@ same @@',
+                patchTruncated: false,
+                added: 10,
+                deleted: 4,
+                changes: 14,
+                reviewMode: 'light_mode',
+            });
+
+            await callHandleExisting({
+                existingPR: { uuid: 'pr-uuid-same', files: [stored] },
+                changedFiles: [
+                    makeChangedFile('src/same.ts', { patch: '@@ same @@' }),
+                ],
+                prioritized: [
+                    { id: 's-new', relevantFile: 'src/same.ts' } as any,
+                ],
+            });
+
+            const [, , ops] =
+                pullRequestsRepository.bulkApplyFileChanges.mock.calls[0];
+            expect(ops.map((op: any) => op.kind)).toEqual(['addSuggestions']);
+            expect(
+                pullRequestsRepository.computeEmbeddedPatchBytes,
+            ).not.toHaveBeenCalled();
+            expect(
+                pullRequestsRepository.computeFileTotals,
+            ).not.toHaveBeenCalled();
+        });
+
+        it('rewrites a file whose patch or counts changed', async () => {
+            const stored = makeExistingFile('src/edited.ts', {
+                patch: '@@ before @@',
+                added: 10,
+                deleted: 4,
+                changes: 14,
+            });
+
+            await callHandleExisting({
+                existingPR: { uuid: 'pr-uuid-edit', files: [stored] },
+                changedFiles: [
+                    makeChangedFile('src/edited.ts', { patch: '@@ after @@' }),
+                ],
+            });
+
+            const [, , ops] =
+                pullRequestsRepository.bulkApplyFileChanges.mock.calls[0];
+            expect(ops).toHaveLength(1);
+            expect(ops[0]).toMatchObject({
+                kind: 'updateFile',
+                fileId: stored.id,
+                data: { patch: '@@ after @@' },
+            });
+            expect(
+                pullRequestsRepository.computeFileTotals,
+            ).toHaveBeenCalledWith('pr-uuid-edit', 'org-1');
+        });
+
+        it('keeps how a file was reviewed when the Git API sends it without that', async () => {
+            const stored = makeExistingFile('src/reviewed.ts', {
+                patch: '@@ before @@',
+                reviewMode: 'heavy_mode',
+                codeReviewModelUsed: {
+                    generateSuggestions: 'model-a',
+                    safeguard: 'model-b',
+                },
+            });
+
+            await callHandleExisting({
+                existingPR: { uuid: 'pr-uuid-rev', files: [stored] },
+                changedFiles: [
+                    makeChangedFile('src/reviewed.ts', {
+                        patch: '@@ after @@',
+                    }),
+                ],
+            });
+
+            const [, , ops] =
+                pullRequestsRepository.bulkApplyFileChanges.mock.calls[0];
+            expect(ops[0].data).toMatchObject({
+                reviewMode: 'heavy_mode',
+                codeReviewModelUsed: {
+                    generateSuggestions: 'model-a',
+                    safeguard: 'model-b',
+                },
+            });
+        });
+
+        it('writes nothing and keeps the stored totals when there are zero ops', async () => {
             const existingPR = {
                 uuid: 'pr-uuid-empty',
                 files: [],
@@ -570,13 +665,13 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             expect(
                 pullRequestsRepository.bulkApplyFileChanges,
             ).not.toHaveBeenCalled();
-            // Totals must still be recomputed — empty changes can
-            // happen on a webhook for status-only updates, and we
-            // want the PR's persisted totals to stay correct even
-            // then.
+            // The totals sum the files' counts: with no file written
+            // they are what is stored, so neither the aggregation over
+            // the document nor the second write runs.
             expect(
                 pullRequestsRepository.computeFileTotals,
-            ).toHaveBeenCalledWith('pr-uuid-empty', 'org-1');
+            ).not.toHaveBeenCalled();
+            expect(pullRequestsRepository.update).not.toHaveBeenCalled();
         });
     });
 
@@ -589,9 +684,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             pullRequestsRepository.bulkApplyFileChanges.mockResolvedValue({
                 attempted: 2,
                 modified: 1,
-                errors: [
-                    { opIndex: 1, code: 11000, message: 'duplicate key' },
-                ],
+                errors: [{ opIndex: 1, code: 11000, message: 'duplicate key' }],
             });
             pullRequestsRepository.computeFileTotals.mockResolvedValue({
                 totalAdded: 5,
@@ -605,21 +698,26 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             };
 
             const logger = (service as any).logger;
+            const onWriteErrors = jest.fn();
 
-            await callHandleExisting({
+            const result = await callHandleExisting({
                 existingPR,
                 changedFiles: [
                     makeChangedFile('src/a.ts'),
                     makeChangedFile('src/b.ts'),
                 ],
+                onWriteErrors,
             });
 
             expect(logger.error).toHaveBeenCalled();
+            // The PR still comes back, so the caller learns of the rejected
+            // write only through the callback (#2412).
+            expect(result).toBeTruthy();
+            expect(onWriteErrors).toHaveBeenCalledWith(1);
             // Despite the partial failure, the totals update still
             // runs — leaving the doc in a coherent state.
             expect(pullRequestsRepository.update).toHaveBeenCalled();
-            const [, patch] =
-                pullRequestsRepository.update.mock.calls[0];
+            const [, patch] = pullRequestsRepository.update.mock.calls[0];
             expect(patch.totalAdded).toBe(5);
         });
     });
@@ -711,10 +809,10 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
 
         it('is case-insensitive and only matches at end-of-filename (no false positives on substrings)', async () => {
             const existingFiles = [
-                makeExistingFile('docs/HERO.PNG'),       // upper-case binary
-                makeExistingFile('design/Logo.Jpeg'),    // mixed-case binary
-                makeExistingFile('src/png-utils.ts'),    // "png" in name — MUST keep patch
-                makeExistingFile('docs/notpng.md'),      // ".md" — MUST keep patch
+                makeExistingFile('docs/HERO.PNG'), // upper-case binary
+                makeExistingFile('design/Logo.Jpeg'), // mixed-case binary
+                makeExistingFile('src/png-utils.ts'), // "png" in name — MUST keep patch
+                makeExistingFile('docs/notpng.md'), // ".md" — MUST keep patch
             ];
             const existingPR = { uuid: 'pr-uuid-case', files: existingFiles };
             // Patch sized below the per-file embedded-diff budget so it is
@@ -735,7 +833,8 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
                 opsArg.find(
                     (op: any) =>
                         op.kind === 'updateFile' &&
-                        op.fileId === existingFiles.find((f) => f.path === path)?.id,
+                        op.fileId ===
+                            existingFiles.find((f) => f.path === path)?.id,
                 );
 
             expect(byFile('docs/HERO.PNG').data.patch).toBe('');
@@ -744,7 +843,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             expect(byFile('docs/notpng.md').data.patch).toBe(medium);
         });
 
-        it('addFile op does NOT carry `patch` either (defense in depth — locks down today\'s behavior)', async () => {
+        it("addFile op does NOT carry `patch` either (defense in depth — locks down today's behavior)", async () => {
             const existingPR = { uuid: 'pr-uuid-fresh', files: [] };
             const changedFiles = [
                 makeChangedFile('src/new.ts', {
@@ -807,17 +906,17 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             const oversized = 'b'.repeat(MAX_PATCH_BYTES_PER_FILE * 2);
             await callHandleExisting({
                 existingPR,
-                changedFiles: [makeChangedFile('src/big.ts', { patch: oversized })],
+                changedFiles: [
+                    makeChangedFile('src/big.ts', { patch: oversized }),
+                ],
             });
 
-            const ops = pullRequestsRepository.bulkApplyFileChanges.mock
-                .calls[0][2];
+            const ops =
+                pullRequestsRepository.bulkApplyFileChanges.mock.calls[0][2];
             const updateOp = ops.find((op: any) => op.kind === 'updateFile');
             expect(updateOp).toBeDefined();
             const patch = updateOp.data.patch;
-            expect(patch.length).toBeLessThanOrEqual(
-                MAX_PATCH_BYTES_PER_FILE,
-            );
+            expect(patch.length).toBeLessThanOrEqual(MAX_PATCH_BYTES_PER_FILE);
             expect(patch.endsWith(TRUNCATED_DIFF_MARKER)).toBe(true);
             expect(updateOp.data.patchTruncated).toBe(true);
         });
@@ -835,8 +934,8 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
                 changedFiles: [makeChangedFile('src/cjk.ts', { patch: cjk })],
             });
 
-            const ops = pullRequestsRepository.bulkApplyFileChanges.mock
-                .calls[0][2];
+            const ops =
+                pullRequestsRepository.bulkApplyFileChanges.mock.calls[0][2];
             const updateOp = ops.find((op: any) => op.kind === 'updateFile');
             expect(
                 Buffer.byteLength(updateOp.data.patch, 'utf8'),
@@ -869,8 +968,8 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
                 ],
             });
 
-            const ops = pullRequestsRepository.bulkApplyFileChanges.mock
-                .calls[0][2];
+            const ops =
+                pullRequestsRepository.bulkApplyFileChanges.mock.calls[0][2];
             const updateOp = ops.find((op: any) => op.kind === 'updateFile');
             expect(updateOp.data.patch).toBe('c'.repeat(1000));
             expect(updateOp.data.patchTruncated).toBe(false);
@@ -894,8 +993,8 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
                 ],
             });
 
-            const ops = pullRequestsRepository.bulkApplyFileChanges.mock
-                .calls[0][2];
+            const ops =
+                pullRequestsRepository.bulkApplyFileChanges.mock.calls[0][2];
             const updateOp = ops.find((op: any) => op.kind === 'updateFile');
             // Must be present and false — omitting the key would leave the
             // stale `true` in Mongo (the repository only $sets present keys).
@@ -937,11 +1036,9 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
                 ],
             });
 
-            const ops = pullRequestsRepository.bulkApplyFileChanges.mock
-                .calls[0][2];
-            const updateOps = ops.filter(
-                (op: any) => op.kind === 'updateFile',
-            );
+            const ops =
+                pullRequestsRepository.bulkApplyFileChanges.mock.calls[0][2];
+            const updateOps = ops.filter((op: any) => op.kind === 'updateFile');
             // first.ts is truncated to the sliver of budget left (marker kept),
             // and the embedded size stays bounded.
             const firstOp = updateOps.find(
@@ -954,9 +1051,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             );
             expect(firstOp.data.patch.length).toBeLessThanOrEqual(leftover);
             // second.ts is dropped once the aggregate budget is exhausted.
-            const secondOp = updateOps.find(
-                (op: any) => op.data.patch === '',
-            );
+            const secondOp = updateOps.find((op: any) => op.data.patch === '');
             expect(secondOp).toBeDefined();
             expect(secondOp.data.patchTruncated).toBe(true);
         });
@@ -974,9 +1069,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
             // First ground-truth read reports the document over the cap (as if
             // another sync spent the budget concurrently); the retry settles it.
             pullRequestsRepository.computeEmbeddedPatchBytes
-                .mockResolvedValueOnce(
-                    MAX_TOTAL_EMBEDDED_PATCH_BYTES + 100_000,
-                )
+                .mockResolvedValueOnce(MAX_TOTAL_EMBEDDED_PATCH_BYTES + 100_000)
                 .mockResolvedValueOnce(0);
 
             await callHandleExisting({
@@ -1044,9 +1137,7 @@ describe('PullRequestsService — #1107 bulk file changes', () => {
                     errors: [],
                 });
             pullRequestsRepository.computeEmbeddedPatchBytes
-                .mockResolvedValueOnce(
-                    MAX_TOTAL_EMBEDDED_PATCH_BYTES + 10_000,
-                )
+                .mockResolvedValueOnce(MAX_TOTAL_EMBEDDED_PATCH_BYTES + 10_000)
                 .mockResolvedValueOnce(0);
 
             await callHandleExisting({

@@ -1,4 +1,5 @@
 import { createLogger } from '@libs/core/log/logger';
+import { ContextReferenceDetectionService } from '@libs/ai-engine/infrastructure/adapters/services/context/context-reference-detection.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import { CODE_BASE_CONFIG_SERVICE_TOKEN } from '@libs/code-review/domain/contracts/CodeBaseConfigService.contract';
 import { IConfigFileMeta } from '@libs/centralized-config/domain/contracts/CentralizedConfigService.contract';
@@ -50,13 +51,21 @@ describe('CentralizedConfigService', () => {
         mockParametersService = {
             findByKey: jest.fn(),
             findOne: jest.fn(),
+            findActiveByKeyInOrganization: jest.fn().mockResolvedValue([]),
         };
+        mockParametersService.findByKey.mockResolvedValue({
+            configValue: {
+                enabled: true,
+                repository: { name: 'central-repo', id: 'central-repo-id' },
+            },
+        });
 
         mockIntegrationConfigService = {
             findIntegrationConfigFormatted: jest.fn(),
         };
 
         mockCodeManagementService = {
+            connectionServerKey: jest.fn(),
             getRepositoryTree: jest.fn(),
             getRepositoryContentFile: jest.fn(),
             getDefaultBranch: jest.fn(),
@@ -106,6 +115,12 @@ describe('CentralizedConfigService', () => {
         const module: TestingModule = await Test.createTestingModule({
             providers: [
                 CentralizedConfigService,
+                {
+                    provide: ContextReferenceDetectionService,
+                    useValue: {
+                        lastDetectionFailed: jest.fn().mockResolvedValue(false),
+                    },
+                },
                 {
                     provide: PARAMETERS_SERVICE_TOKEN,
                     useValue: mockParametersService,
@@ -873,7 +888,9 @@ describe('CentralizedConfigService', () => {
             });
 
             expect(result.success).toBe(true);
-            expect(mockPullRequestMessagesService.delete).not.toHaveBeenCalled();
+            expect(
+                mockPullRequestMessagesService.delete,
+            ).not.toHaveBeenCalled();
         });
     });
 
@@ -1084,6 +1101,382 @@ describe('CentralizedConfigService', () => {
                 mockPullRequestMessagesService.delete,
             ).not.toHaveBeenCalled();
         });
+
+        /**
+         * Sync ignores the previous database row and deletes a key the file
+         * does not contain. Rejecting a non-boolean must not take a stored
+         * opt-out with it. Omitting the key still deletes it.
+         */
+        describe('rejected conversation.implicitReplies', () => {
+            const repoFile: IConfigFileMeta[] = [
+                {
+                    repositoryId: 'repo-1',
+                    centralizedDirectoryPath: 'repo1',
+                },
+            ];
+
+            function mockStored(configValue: Record<string, unknown>) {
+                mockParametersService.findByKey.mockImplementation(
+                    (key: string) => {
+                        if (key === ParametersKey.CENTRALIZED_CONFIG) {
+                            return Promise.resolve({
+                                configValue: {
+                                    enabled: true,
+                                    repository: {
+                                        id: 'c-1',
+                                        name: 'centralized',
+                                    },
+                                },
+                            });
+                        }
+                        if (key === ParametersKey.CODE_REVIEW_CONFIG) {
+                            return Promise.resolve({ configValue });
+                        }
+                        return Promise.resolve({ configValue: {} });
+                    },
+                );
+            }
+
+            function savedConfig() {
+                return mockUpdateOrCreateCodeReviewParameterUseCase.execute.mock
+                    .calls[0][0].configValue;
+            }
+
+            it('keeps the stored repository opt-out when the file value is rejected', async () => {
+                mockStored({
+                    configs: {},
+                    repositories: [
+                        {
+                            id: 'repo-1',
+                            configs: {
+                                conversation: { implicitReplies: false },
+                            },
+                        },
+                    ],
+                });
+                mockCodeBaseConfigService.getKodusConfigFile.mockImplementation(
+                    async (params: {
+                        onRejectedImplicitReplies?: () => void;
+                    }) => {
+                        params.onRejectedImplicitReplies?.();
+                        return {
+                            automatedReviewActive: false,
+                            conversation: {},
+                        };
+                    },
+                );
+
+                await service.synchronizeConfigs({
+                    organizationAndTeamData,
+                    configFiles: repoFile,
+                    actor,
+                });
+
+                expect(savedConfig()).toEqual({
+                    automatedReviewActive: false,
+                    conversation: { implicitReplies: false },
+                });
+            });
+
+            it('still deletes the opt-out when the file omits the key', async () => {
+                mockStored({
+                    configs: {},
+                    repositories: [
+                        {
+                            id: 'repo-1',
+                            configs: {
+                                conversation: { implicitReplies: false },
+                            },
+                        },
+                    ],
+                });
+                mockCodeBaseConfigService.getKodusConfigFile.mockResolvedValue({
+                    automatedReviewActive: false,
+                });
+
+                await service.synchronizeConfigs({
+                    organizationAndTeamData,
+                    configFiles: repoFile,
+                    actor,
+                });
+
+                expect(savedConfig()).toEqual({
+                    automatedReviewActive: false,
+                });
+            });
+
+            it('does not copy a stored non-boolean', async () => {
+                mockStored({
+                    configs: {},
+                    repositories: [
+                        {
+                            id: 'repo-1',
+                            configs: {
+                                conversation: { implicitReplies: 'false' },
+                            },
+                        },
+                    ],
+                });
+                mockCodeBaseConfigService.getKodusConfigFile.mockImplementation(
+                    async (params: {
+                        onRejectedImplicitReplies?: () => void;
+                    }) => {
+                        params.onRejectedImplicitReplies?.();
+                        return {
+                            automatedReviewActive: false,
+                            conversation: {},
+                        };
+                    },
+                );
+
+                await service.synchronizeConfigs({
+                    organizationAndTeamData,
+                    configFiles: repoFile,
+                    actor,
+                });
+
+                expect(savedConfig()).toEqual({
+                    automatedReviewActive: false,
+                    conversation: {},
+                });
+            });
+
+            it('keeps the opt-out when the directory group has the same paths', async () => {
+                mockStored({
+                    configs: { conversation: { implicitReplies: true } },
+                    repositories: [
+                        {
+                            id: 'repo-1',
+                            configs: {
+                                conversation: { implicitReplies: true },
+                            },
+                            directories: [
+                                {
+                                    id: 'dir-1',
+                                    folders: [
+                                        { id: 'f1', name: 'src', path: '/src' },
+                                        { id: 'f2', name: 'lib', path: '/lib' },
+                                    ],
+                                    configs: {
+                                        conversation: {
+                                            implicitReplies: false,
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                });
+                mockCodeBaseConfigService.getKodusConfigFile.mockImplementation(
+                    async (params: {
+                        onRejectedImplicitReplies?: () => void;
+                    }) => {
+                        params.onRejectedImplicitReplies?.();
+                        return {
+                            automatedReviewActive: false,
+                            conversation: {},
+                        };
+                    },
+                );
+
+                await service.synchronizeConfigs({
+                    organizationAndTeamData,
+                    configFiles: [
+                        {
+                            repositoryId: 'repo-1',
+                            centralizedDirectoryPath: 'repo1/src',
+                            directoryPaths: ['/src', '/lib'],
+                        },
+                    ],
+                    actor,
+                });
+
+                expect(savedConfig()).toEqual({
+                    automatedReviewActive: false,
+                    conversation: { implicitReplies: false },
+                });
+            });
+
+            it('does not invent a value when matching directories disagree', async () => {
+                mockStored({
+                    configs: {},
+                    repositories: [
+                        {
+                            id: 'repo-1',
+                            configs: {
+                                conversation: { implicitReplies: false },
+                            },
+                            directories: [
+                                {
+                                    id: 'dir-1',
+                                    folders: [
+                                        { id: 'f1', name: 'src', path: '/src' },
+                                    ],
+                                    configs: {
+                                        conversation: {
+                                            implicitReplies: false,
+                                        },
+                                    },
+                                },
+                                {
+                                    id: 'dir-2',
+                                    folders: [
+                                        { id: 'f2', name: 'lib', path: '/lib' },
+                                    ],
+                                    configs: {
+                                        conversation: { implicitReplies: true },
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                });
+                mockCodeBaseConfigService.getKodusConfigFile.mockImplementation(
+                    async (params: {
+                        onRejectedImplicitReplies?: () => void;
+                    }) => {
+                        params.onRejectedImplicitReplies?.();
+                        return {
+                            automatedReviewActive: false,
+                            conversation: {},
+                        };
+                    },
+                );
+
+                await service.synchronizeConfigs({
+                    organizationAndTeamData,
+                    configFiles: [
+                        {
+                            repositoryId: 'repo-1',
+                            centralizedDirectoryPath: 'repo1/src',
+                            directoryPaths: ['/src', '/lib'],
+                        },
+                    ],
+                    actor,
+                });
+
+                expect(savedConfig()).toEqual({
+                    automatedReviewActive: false,
+                    conversation: {},
+                });
+            });
+
+            it('does not copy a smaller group onto paths the file adds', async () => {
+                mockStored({
+                    configs: {},
+                    repositories: [
+                        {
+                            id: 'repo-1',
+                            configs: {},
+                            directories: [
+                                {
+                                    id: 'dir-1',
+                                    folders: [
+                                        { id: 'f1', name: 'src', path: '/src' },
+                                    ],
+                                    configs: {
+                                        conversation: {
+                                            implicitReplies: false,
+                                        },
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                });
+                mockCodeBaseConfigService.getKodusConfigFile.mockImplementation(
+                    async (params: {
+                        onRejectedImplicitReplies?: () => void;
+                    }) => {
+                        params.onRejectedImplicitReplies?.();
+                        return {
+                            automatedReviewActive: false,
+                            conversation: {},
+                        };
+                    },
+                );
+
+                await service.synchronizeConfigs({
+                    organizationAndTeamData,
+                    configFiles: [
+                        {
+                            repositoryId: 'repo-1',
+                            centralizedDirectoryPath: 'repo1/src',
+                            directoryPaths: ['/src', '/lib'],
+                        },
+                    ],
+                    actor,
+                });
+
+                expect(savedConfig()).toEqual({
+                    automatedReviewActive: false,
+                    conversation: {},
+                });
+            });
+
+            it('uses the group whose paths equal the file, not one that overlaps', async () => {
+                mockStored({
+                    configs: {},
+                    repositories: [
+                        {
+                            id: 'repo-1',
+                            configs: {},
+                            directories: [
+                                {
+                                    id: 'dir-1',
+                                    folders: [
+                                        { id: 'f1', name: 'src', path: '/src' },
+                                    ],
+                                    configs: {
+                                        conversation: {
+                                            implicitReplies: false,
+                                        },
+                                    },
+                                },
+                                {
+                                    id: 'dir-2',
+                                    folders: [
+                                        { id: 'f2', name: 'src', path: '/src' },
+                                        { id: 'f3', name: 'lib', path: '/lib' },
+                                    ],
+                                    configs: {
+                                        conversation: { implicitReplies: true },
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                });
+                mockCodeBaseConfigService.getKodusConfigFile.mockImplementation(
+                    async (params: {
+                        onRejectedImplicitReplies?: () => void;
+                    }) => {
+                        params.onRejectedImplicitReplies?.();
+                        return {
+                            automatedReviewActive: false,
+                            conversation: {},
+                        };
+                    },
+                );
+
+                await service.synchronizeConfigs({
+                    organizationAndTeamData,
+                    configFiles: [
+                        {
+                            repositoryId: 'repo-1',
+                            centralizedDirectoryPath: 'repo1/src',
+                            directoryPaths: ['/src', '/lib'],
+                        },
+                    ],
+                    actor,
+                });
+
+                expect(savedConfig()).toEqual({
+                    automatedReviewActive: false,
+                    conversation: { implicitReplies: true },
+                });
+            });
+        });
     });
 
     // Backfill for the four methods that had no direct unit test — the gap
@@ -1179,10 +1572,9 @@ describe('CentralizedConfigService', () => {
                 mockCodeManagementService.getRepositoryContentFile.mockResolvedValue(
                     {
                         data: {
-                            content: Buffer.from(
-                                yamlContent,
-                                'utf-8',
-                            ).toString('base64'),
+                            content: Buffer.from(yamlContent, 'utf-8').toString(
+                                'base64',
+                            ),
                             encoding: 'base64',
                         },
                     },
@@ -1437,6 +1829,7 @@ describe('CentralizedConfigService', () => {
                     centralizedConfig: {
                         path: '.kody-rules/memories/logging.yml',
                         status: 'synced',
+                        sourceRepositoryId: 'central-repo-id',
                     },
                 }),
                 'org-1',
@@ -1523,6 +1916,7 @@ describe('CentralizedConfigService', () => {
                     centralizedConfig: {
                         path: '.kody-rules/review/security.yml',
                         status: 'synced',
+                        sourceRepositoryId: 'central-repo-id',
                     },
                     status: 'pending',
                     origin: 'past_reviews',
@@ -1685,6 +2079,7 @@ describe('CentralizedConfigService', () => {
                     centralizedConfig: {
                         path: '.kody-rules/review/style.yml',
                         status: 'synced',
+                        sourceRepositoryId: 'central-repo-id',
                     },
                     status: 'active',
                 }),
@@ -1774,6 +2169,7 @@ describe('CentralizedConfigService', () => {
                     centralizedConfig: {
                         path: '.kody-rules/review/docs.yml',
                         status: 'synced',
+                        sourceRepositoryId: 'central-repo-id',
                     },
                 }),
                 'org-1',
@@ -1934,9 +2330,7 @@ describe('CentralizedConfigService', () => {
                 // Non-empty discovery (a real file list that just doesn't
                 // include pending.yml) so the #1518 empty-discovery guard does
                 // not trigger — this validates genuine stale removal.
-                ruleFiles: [
-                    { path: '.kody-rules/review/other.yml' } as any,
-                ],
+                ruleFiles: [{ path: '.kody-rules/review/other.yml' } as any],
             });
 
             expect(result.success).toBe(true);
@@ -1978,9 +2372,7 @@ describe('CentralizedConfigService', () => {
             const result = await service.removeStaleKodyRules({
                 organizationAndTeamData,
                 actor,
-                ruleFiles: [
-                    { path: '.kody-rules/review/kept.yml' } as any,
-                ],
+                ruleFiles: [{ path: '.kody-rules/review/kept.yml' } as any],
             });
 
             expect(result.success).toBe(true);
@@ -2024,9 +2416,7 @@ describe('CentralizedConfigService', () => {
             const result = await service.removeStaleKodyRules({
                 organizationAndTeamData,
                 actor,
-                ruleFiles: [
-                    { path: '.kody-rules/review/kept.yml' } as any,
-                ],
+                ruleFiles: [{ path: '.kody-rules/review/kept.yml' } as any],
             });
 
             expect(result.success).toBe(true);
@@ -2055,9 +2445,7 @@ describe('CentralizedConfigService', () => {
             const result = await service.removeStaleKodyRules({
                 organizationAndTeamData,
                 actor,
-                ruleFiles: [
-                    { path: '.kody-rules/review/other.yml' } as any,
-                ],
+                ruleFiles: [{ path: '.kody-rules/review/other.yml' } as any],
             });
 
             expect(result.success).toBe(true);
@@ -2097,9 +2485,7 @@ describe('CentralizedConfigService', () => {
             const result = await service.removeStaleKodyRules({
                 organizationAndTeamData,
                 actor,
-                ruleFiles: [
-                    { path: '.kody-rules/review/other.yml' } as any,
-                ],
+                ruleFiles: [{ path: '.kody-rules/review/other.yml' } as any],
             });
 
             expect(result.success).toBe(true);
@@ -2171,11 +2557,14 @@ describe('CentralizedConfigService.synchronizeKodyRules — rejected rule files'
     function makeService(ruleContent: Record<string, unknown>) {
         const createOrUpdateKodyRulesUseCase = { execute: jest.fn() };
         const service = new CentralizedConfigService(
-            {} as any, // parametersService
+            {
+                findByKey: jest.fn(),
+                findActiveByKeyInOrganization: jest.fn().mockResolvedValue([]),
+            } as any, // parametersService
             {
                 findIntegrationConfigFormatted: jest.fn().mockResolvedValue([]),
             } as any,
-            {} as any, // codeManagementService
+            { connectionServerKey: jest.fn() } as any, // codeManagementService
             { execute: jest.fn() } as any, // updateOrCreateCodeReviewParameterUseCase
             {} as any,
             {} as any,
@@ -2185,6 +2574,7 @@ describe('CentralizedConfigService.synchronizeKodyRules — rejected rule files'
             createOrUpdateKodyRulesUseCase as any,
             {} as any,
             { findByOrganizationId: jest.fn().mockResolvedValue(null) } as any,
+            { lastDetectionFailed: jest.fn().mockResolvedValue(false) } as any,
         );
         jest.spyOn(service, 'getCentralizedConfigRepository').mockResolvedValue(
             { id: 'repo-central', name: 'central' } as any,
@@ -2237,6 +2627,50 @@ describe('CentralizedConfigService.synchronizeKodyRules — rejected rule files'
         expect(error).toContain('inheritance.inheritable: ');
         expect(error).toContain('severity: ');
         expect(error).toContain('; ');
+    });
+
+    it.each(['Low', 'Medium', 'High', 'CRITICAL'])(
+        'syncs a rule whose severity is written %s',
+        async (severity) => {
+            const { service, createOrUpdateKodyRulesUseCase } = makeService({
+                title: 'Add tests',
+                rule: 'Every defensive branch needs a test',
+                severity,
+            });
+
+            const result = await service.synchronizeKodyRules({
+                organizationAndTeamData,
+                ruleFiles: [ruleFile],
+                actor,
+            });
+
+            expect(result.failureDetails).toBeUndefined();
+            expect(
+                createOrUpdateKodyRulesUseCase.execute,
+            ).toHaveBeenCalledTimes(1);
+            expect(
+                createOrUpdateKodyRulesUseCase.execute.mock.calls[0][0]
+                    .severity,
+            ).toBe(severity.toLowerCase());
+        },
+    );
+
+    it('defaults a rule without severity to medium', async () => {
+        const { service, createOrUpdateKodyRulesUseCase } = makeService({
+            title: 'Add tests',
+            rule: 'Every defensive branch needs a test',
+        });
+
+        const result = await service.synchronizeKodyRules({
+            organizationAndTeamData,
+            ruleFiles: [ruleFile],
+            actor,
+        });
+
+        expect(result.failureDetails).toBeUndefined();
+        expect(
+            createOrUpdateKodyRulesUseCase.execute.mock.calls[0][0].severity,
+        ).toBe('medium');
     });
 
     it('still syncs a rule that passes the schema', async () => {

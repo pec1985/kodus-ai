@@ -10,6 +10,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { createLogger } from '@libs/core/log/logger';
 
 import {
+    ConfigValueMerge,
     IOrganizationParametersRepository,
     ORGANIZATION_PARAMETERS_REPOSITORY_TOKEN,
 } from '@libs/organization/domain/organizationParameters/contracts/organizationParameters.repository.contract';
@@ -98,6 +99,32 @@ export class OrganizationParametersService
 
     delete(uuid: string): Promise<void> {
         return this.organizationParametersRepository.delete(uuid);
+    }
+
+    mergeConfigValue(
+        configKey: OrganizationParametersKey,
+        organizationId: string,
+        patch: Record<string, unknown>,
+        options?: ConfigValueMerge,
+    ): Promise<void> {
+        return this.organizationParametersRepository.mergeConfigValue(
+            configKey,
+            organizationId,
+            patch,
+            options,
+        );
+    }
+
+    seedBotIds(
+        organizationId: string,
+        botIds: string[],
+        options?: { connectionId?: string },
+    ): Promise<void> {
+        return this.organizationParametersRepository.seedBotIds(
+            organizationId,
+            botIds,
+            options,
+        );
     }
 
     async findByKey(

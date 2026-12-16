@@ -13,6 +13,15 @@ import {
     ISuggestionByPR,
 } from '../interfaces/pullRequests.interface';
 
+export type SaveDataStructureOptions = {
+    /** The review's save: keep the stored status, merged and closedAt. */
+    keepStoredState?: boolean;
+    filesUnchanged?: boolean;
+    /** Told how many file writes the bulk write rejected; the save still
+     *  returns the PR. */
+    onWriteErrors?: (count: number) => void;
+};
+
 export const PULL_REQUESTS_SERVICE_TOKEN = Symbol.for('PullRequestsService');
 
 export interface IPullRequestsService extends IPullRequestsRepository {
@@ -23,6 +32,7 @@ export interface IPullRequestsService extends IPullRequestsRepository {
     findById(uuid: string): Promise<PullRequestsEntity | null>;
     findOne(
         filter?: Partial<IPullRequests>,
+        projection?: Record<string, 0 | 1>,
     ): Promise<PullRequestsEntity | null>;
     find(filter?: Partial<IPullRequests>): Promise<PullRequestsEntity[]>;
 
@@ -43,8 +53,7 @@ export interface IPullRequestsService extends IPullRequestsRepository {
         organizationAndTeamData: OrganizationAndTeamData,
         commits: ICommit[],
         prLevelSuggestions?: ISuggestionByPR[],
-        /** The review's save: keep the stored status, merged and closedAt. */
-        options?: { keepStoredState?: boolean },
+        options?: SaveDataStructureOptions,
     ): Promise<IPullRequests | null>;
 
     extractUser(
@@ -136,6 +145,15 @@ export interface IPullRequestsService extends IPullRequestsRepository {
             unresolvedOnly?: boolean;
             openOnly?: boolean;
         },
+    ): Promise<number>;
+    /**
+     * Pull requests an author opened in the organization, counting no further
+     * than `limit`: callers that only tell 0, 1 and "more" apart stop there.
+     */
+    countByAuthor(
+        organizationId: string,
+        authorId: string,
+        limit: number,
     ): Promise<number>;
     /** PR numbers of one repository — see the repository contract. */
     findNumbersByRepositoryId(

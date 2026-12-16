@@ -1,5 +1,10 @@
 import { ExecuteCliReviewUseCase } from '../execute-cli-review.use-case';
-import { KodyRulesStatus } from '@libs/kodyRules/domain/interfaces/kodyRules.interface';
+import {
+    KodyRulesScope,
+    KodyRulesStatus,
+} from '@libs/kodyRules/domain/interfaces/kodyRules.interface';
+import { buildOrchestratorInput } from '@libs/code-review/pipeline/stages/build-orchestrator-input';
+import { judgeKodyRulesSharded } from '@libs/code-review/infrastructure/agents/collaborators/kody-rules-sharded.judge';
 import { PlatformType } from '@libs/core/domain/enums/platform-type.enum';
 import { resolveKodyLearningSettings } from '@libs/common/utils/kody-rules/kody-learning-settings';
 
@@ -48,7 +53,7 @@ function createMocks() {
     };
 
     const kodyRulesService = {
-        findByOrganizationId: jest.fn().mockResolvedValue(null),
+        findLiveRulesByOrganizationId: jest.fn().mockResolvedValue(null),
         // Default: nothing to reconcile (returns null → caller keeps loaded rules).
         syncRulesWithPlanLimit: jest.fn().mockResolvedValue(null),
     };
@@ -72,6 +77,7 @@ function createMocks() {
     const codeManagementService = {
         getTypeIntegration: jest.fn().mockResolvedValue(null),
         getDefaultBranch: jest.fn().mockResolvedValue('develop'),
+        connectionIdFor: jest.fn().mockResolvedValue(undefined),
     };
 
     // Default: what the stored global and repository levels say, i.e. no
@@ -619,7 +625,7 @@ describe('ExecuteCliReviewUseCase', () => {
                 }),
             });
 
-            kodyRulesService.findByOrganizationId.mockResolvedValue({
+            kodyRulesService.findLiveRulesByOrganizationId.mockResolvedValue({
                 toObject: () => ({
                     rules: [globalRule, repoRule],
                 }),
@@ -640,7 +646,13 @@ describe('ExecuteCliReviewUseCase', () => {
             expect(result.config.kodyRules).toHaveLength(2);
             expect(
                 kodyRulesValidationService.filterKodyRules,
-            ).toHaveBeenCalledWith([globalRule, repoRule], '123');
+            ).toHaveBeenCalledWith(
+                [globalRule, repoRule],
+                '123',
+                undefined,
+                undefined,
+                undefined,
+            );
         });
 
         it.each([
@@ -687,7 +699,9 @@ describe('ExecuteCliReviewUseCase', () => {
                         },
                     }),
                 });
-                kodyRulesService.findByOrganizationId.mockResolvedValue(null);
+                kodyRulesService.findLiveRulesByOrganizationId.mockResolvedValue(
+                    null,
+                );
 
                 const result = await (useCase as any).loadUserConfigWithRules(
                     orgAndTeam,
@@ -733,7 +747,9 @@ describe('ExecuteCliReviewUseCase', () => {
                     },
                 }),
             });
-            kodyRulesService.findByOrganizationId.mockResolvedValue(null);
+            kodyRulesService.findLiveRulesByOrganizationId.mockResolvedValue(
+                null,
+            );
             codeBaseConfigService.getMergedCodeReviewConfigs.mockResolvedValue({
                 reviewMode: 'heavy',
             });
@@ -769,7 +785,7 @@ describe('ExecuteCliReviewUseCase', () => {
                 }),
             });
 
-            kodyRulesService.findByOrganizationId.mockResolvedValue({
+            kodyRulesService.findLiveRulesByOrganizationId.mockResolvedValue({
                 toObject: () => ({ rules: [] }),
             });
 
@@ -782,7 +798,13 @@ describe('ExecuteCliReviewUseCase', () => {
             expect(result.repositoryName).toBeNull();
             expect(
                 kodyRulesValidationService.filterKodyRules,
-            ).toHaveBeenCalledWith([], 'global');
+            ).toHaveBeenCalledWith(
+                [],
+                'global',
+                undefined,
+                undefined,
+                undefined,
+            );
         });
 
         it('should return default config on error', async () => {
@@ -828,7 +850,7 @@ describe('ExecuteCliReviewUseCase', () => {
                     configValue: { configs: {}, repositories: [] },
                 }),
             });
-            kodyRulesService.findByOrganizationId.mockResolvedValue({
+            kodyRulesService.findLiveRulesByOrganizationId.mockResolvedValue({
                 toObject: () => ({ rules: [lockedRule] }),
             });
             // Paid plan → sync reactivates and returns the fresh doc.
@@ -853,7 +875,13 @@ describe('ExecuteCliReviewUseCase', () => {
             // filterKodyRules must see the SYNCED (ACTIVE) rule, not the parked one.
             expect(
                 kodyRulesValidationService.filterKodyRules,
-            ).toHaveBeenCalledWith([unlockedRule], 'global');
+            ).toHaveBeenCalledWith(
+                [unlockedRule],
+                'global',
+                undefined,
+                undefined,
+                undefined,
+            );
         });
     });
 
@@ -895,7 +923,7 @@ describe('ExecuteCliReviewUseCase', () => {
 
             // In trial mode, should NOT load kody rules
             expect(
-                kodyRulesService.findByOrganizationId,
+                kodyRulesService.findLiveRulesByOrganizationId,
             ).not.toHaveBeenCalled();
             expect(result.issues).toHaveLength(0);
 
@@ -1088,6 +1116,52 @@ describe('ExecuteCliReviewUseCase', () => {
             mockExecute.mockRestore();
         });
 
+        it('runs heavy for a team set to Ultra: the CLI has no Ultra', async () => {
+            const { useCase } = createMocks();
+            jest.spyOn(
+                useCase as any,
+                'loadUserConfigWithRules',
+            ).mockResolvedValue({
+                config: {
+                    ...(useCase as any).getDefaultConfig(),
+                    reviewMode: 'ultra',
+                },
+                repositoryId: 'global',
+                repositoryName: null,
+            });
+            const seen: any[] = [];
+            const mockExecute = jest
+                .spyOn(
+                    require('@libs/core/infrastructure/pipeline/services/pipeline-executor.service')
+                        .PipelineExecutor.prototype,
+                    'execute',
+                )
+                .mockImplementation(async (context: any) => {
+                    seen.push(context);
+                    return {
+                        cliResponse: {
+                            summary: 'No issues',
+                            issues: [],
+                            filesAnalyzed: 1,
+                            duration: 100,
+                        },
+                    };
+                });
+
+            for (const config of [{}, { balanced: true }]) {
+                await useCase.execute({
+                    organizationAndTeamData: orgAndTeam,
+                    input: { diff: '+ hello', config } as any,
+                    isTrialMode: false,
+                });
+            }
+
+            expect(seen.map((c) => c.heavy)).toEqual([true, false]);
+            expect(seen.every((c) => !c.ultra)).toBe(true);
+
+            mockExecute.mockRestore();
+        });
+
         it('should pass resolved repositoryId to pipeline context', async () => {
             const {
                 useCase,
@@ -1111,7 +1185,7 @@ describe('ExecuteCliReviewUseCase', () => {
                 }),
             });
 
-            kodyRulesService.findByOrganizationId.mockResolvedValue({
+            kodyRulesService.findLiveRulesByOrganizationId.mockResolvedValue({
                 toObject: () => ({
                     rules: [makeRule({ repositoryId: 'repo-555' })],
                 }),
@@ -1155,9 +1229,80 @@ describe('ExecuteCliReviewUseCase', () => {
             expect(result.issues).toHaveLength(1);
             expect(
                 kodyRulesValidationService.filterKodyRules,
-            ).toHaveBeenCalledWith(expect.any(Array), 'repo-555');
+            ).toHaveBeenCalledWith(
+                expect.any(Array),
+                'repo-555',
+                undefined,
+                undefined,
+                undefined,
+            );
 
             mockExecute.mockRestore();
+        });
+
+        // QA retest on #2420 (Failed 1): the CLI has no pull request. It used
+        // to send the placeholder title "CLI Review" to the rules judge, which
+        // flagged a file-scoped PR-title rule against it on every file.
+        it('gives the Kody Rules file shard no PR title to judge', async () => {
+            const { useCase, parametersService } = createMocks();
+            parametersService.findByKey.mockResolvedValue(null);
+
+            let captured: any;
+            const mockExecute = jest
+                .spyOn(
+                    require('@libs/core/infrastructure/pipeline/services/pipeline-executor.service')
+                        .PipelineExecutor.prototype,
+                    'execute',
+                )
+                .mockImplementation(async (context: any) => {
+                    captured = context;
+                    return {
+                        cliResponse: {
+                            summary: 'ok',
+                            issues: [],
+                            filesAnalyzed: 1,
+                            duration: 1,
+                        },
+                    };
+                });
+            try {
+                await useCase.execute({
+                    organizationAndTeamData: orgAndTeam,
+                    input: { diff: '+ hello' },
+                });
+            } finally {
+                mockExecute.mockRestore();
+            }
+
+            const agentInput = buildOrchestratorInput(captured, {
+                changedFiles: captured.changedFiles,
+                prNumber: 0,
+                repositoryId: captured.repository.id,
+                adaptiveProfile: {},
+            } as any);
+            const prompts: string[] = [];
+            await judgeKodyRulesSharded({
+                changedFiles: captured.changedFiles,
+                rules: [
+                    {
+                        uuid: 'title-rule',
+                        title: 'Clear scoped PR title (file scope)',
+                        rule: 'The PR title must start with [qa2420-file].',
+                        scope: KodyRulesScope.FILE,
+                    } as any,
+                ],
+                runJudge: async ({ user }) => {
+                    prompts.push(user);
+                    return [];
+                },
+                prTitle: agentInput.prTitle,
+                prBody: agentInput.prBody,
+            });
+
+            expect(prompts).toHaveLength(1);
+            // No PR element of any shape, and no placeholder text anywhere.
+            expect(prompts[0]).not.toMatch(/<\/?PR\b/);
+            expect(prompts[0]).not.toMatch(/CLI Review|Description:/);
         });
 
         it('forwards config.focus to context.reviewDirective (CLI @kody review focus), sanitized', async () => {
@@ -1229,5 +1374,55 @@ describe('ExecuteCliReviewUseCase', () => {
             expect(captured.reviewDirective).toBeUndefined();
             mockExecute.mockRestore();
         });
+    });
+});
+
+describe('ExecuteCliReviewUseCase — rules of several Git connections', () => {
+    const org = { organizationId: 'org-1', teamId: 'team-1' };
+    const rules = [makeRule()];
+
+    it("filters the rules by the reviewed repository's own connection", async () => {
+        const { useCase, codeManagementService, kodyRulesValidationService } =
+            createMocks();
+        codeManagementService.connectionIdFor.mockResolvedValue('gl-b');
+
+        await (useCase as any).rulesForRepository(org, rules, {
+            id: 'repo-1',
+            name: 'api',
+        });
+
+        expect(codeManagementService.connectionIdFor).toHaveBeenCalledWith(
+            org,
+            { id: 'repo-1', name: 'api' },
+        );
+        expect(kodyRulesValidationService.filterKodyRules).toHaveBeenCalledWith(
+            rules,
+            'repo-1',
+            undefined,
+            undefined,
+            'gl-b',
+        );
+    });
+
+    it('keeps a connection the key already names, and asks nothing for an unknown repository', async () => {
+        const { useCase, codeManagementService, kodyRulesValidationService } =
+            createMocks();
+
+        await (useCase as any).rulesForRepository(
+            { ...org, integrationId: 'gh-a' },
+            rules,
+            { id: 'repo-1', name: 'api' },
+        );
+        await (useCase as any).rulesForRepository(org, rules, {
+            id: 'global',
+            name: null,
+        });
+
+        expect(codeManagementService.connectionIdFor).not.toHaveBeenCalled();
+        expect(
+            kodyRulesValidationService.filterKodyRules.mock.calls.map(
+                (call) => call[4],
+            ),
+        ).toEqual(['gh-a', undefined]);
     });
 });

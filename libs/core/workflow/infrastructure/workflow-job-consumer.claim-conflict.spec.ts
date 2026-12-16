@@ -1,3 +1,4 @@
+import { RecordedJobFailure } from '../domain/errors/recorded-job-failure.error';
 import { SliceChildExitError } from '@libs/core/workflow/domain/errors/slice-child-exit.error';
 import { ClaimConflictError } from '@libs/core/workflow/domain/errors/claim-conflict.error';
 import { ErrorClassification } from '@libs/core/workflow/domain/enums/error-classification.enum';
@@ -111,6 +112,23 @@ describe('WorkflowJobConsumer claim conflict and scan slices', () => {
         jest.clearAllTimers();
     });
 
+    it('requeues a recorded graph failure without overwriting its classification or replacement', async () => {
+        const error = new RecordedJobFailure(
+            'Repository graph build failed temporarily',
+        );
+        const { consumer, jobRepository, inboxRepository } = makeConsumer({
+            process: jest.fn().mockRejectedValue(error),
+        });
+        await expect(
+            (consumer as WorkflowJobConsumer).handleAstGraphBuildJob(
+                { jobId: 'job-1' },
+                amqpMsg('msg-1') as never,
+            ),
+        ).rejects.toBe(error);
+        expect(jobRepository.update).not.toHaveBeenCalled();
+        expect(inboxRepository.releaseIfHeldBy).toHaveBeenCalled();
+    });
+
     it('throws ClaimConflictError without failing the job when the inbox is held', async () => {
         const { consumer, jobRepository } = makeScanConsumer({
             claim: jest.fn().mockResolvedValue(null),
@@ -126,7 +144,10 @@ describe('WorkflowJobConsumer claim conflict and scan slices', () => {
                 { jobId: 'job-1' },
                 amqpMsg('msg-1'),
             ),
-        ).rejects.toBeInstanceOf(ClaimConflictError);
+        ).rejects.toMatchObject({
+            name: 'ClaimConflictError',
+            returnToQueue: false,
+        });
 
         expect(jobRepository.update).not.toHaveBeenCalled();
     });
@@ -230,7 +251,7 @@ describe('WorkflowJobConsumer claim conflict and scan slices', () => {
         expect(runChild).toHaveBeenCalled();
     });
 
-    it('requeues an aborted slice without failing the job', async () => {
+    it('delays a slice aborted under a live consumer, without failing the job', async () => {
         jest.useFakeTimers();
         runChild.mockImplementation(
             (_jobId, options) =>
@@ -250,14 +271,45 @@ describe('WorkflowJobConsumer claim conflict and scan slices', () => {
             { jobId: 'job-1' },
             amqpMsg('msg-1'),
         );
-        const assertion =
-            expect(done).rejects.toBeInstanceOf(ClaimConflictError);
+        const assertion = expect(done).rejects.toMatchObject({
+            name: 'ClaimConflictError',
+            returnToQueue: false,
+        });
         await jest.advanceTimersByTimeAsync(30_000);
         await assertion;
 
         expect(jobRepository.update).not.toHaveBeenCalled();
         expect(inboxRepository.releaseIfHeldBy).toHaveBeenCalled();
         expect(inboxRepository.completeIfHeldBy).not.toHaveBeenCalled();
+    });
+
+    it('returns a slice stopped by shutdown to its queue', async () => {
+        runChild.mockImplementation(
+            (_jobId, options) =>
+                new Promise((_resolve, reject) => {
+                    options?.abortSignal?.addEventListener('abort', () => {
+                        reject(childExit(SECURITY_SCAN_SLICE_EXIT_PREEMPTED));
+                    });
+                }),
+        );
+        const { consumer, inboxRepository, jobRepository } = makeScanConsumer();
+
+        const done = (consumer as any).processWorkflowJob(
+            'workflow-job-consumer.security_scan',
+            SECURITY_SCAN_JOB_QUEUE,
+            { jobId: 'job-1' },
+            amqpMsg('msg-1'),
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        (consumer as any).abortInFlightWork();
+
+        await expect(done).rejects.toMatchObject({
+            name: 'ClaimConflictError',
+            returnToQueue: true,
+        });
+        expect(jobRepository.update).not.toHaveBeenCalled();
+        expect(jobRepository.failIfProcessing).not.toHaveBeenCalled();
+        expect(inboxRepository.releaseIfHeldBy).toHaveBeenCalled();
     });
 
     it('does not overwrite the child job FAILED on a numeric exit', async () => {
@@ -330,7 +382,7 @@ describe('WorkflowJobConsumer claim conflict and scan slices', () => {
         );
     });
 
-    it('requeues a preempted child exit without failing the job', async () => {
+    it('delays a child that preempted itself before shutdown, without failing the job', async () => {
         runChild.mockRejectedValue(
             childExit(SECURITY_SCAN_SLICE_EXIT_PREEMPTED),
         );
@@ -347,7 +399,10 @@ describe('WorkflowJobConsumer claim conflict and scan slices', () => {
                 { jobId: 'job-1' },
                 amqpMsg('msg-1'),
             ),
-        ).rejects.toBeInstanceOf(ClaimConflictError);
+        ).rejects.toMatchObject({
+            name: 'ClaimConflictError',
+            returnToQueue: false,
+        });
 
         expect(jobRepository.update).not.toHaveBeenCalled();
         expect(jobRepository.failIfProcessing).not.toHaveBeenCalled();

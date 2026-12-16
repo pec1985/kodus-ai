@@ -1,6 +1,7 @@
 import { Injectable, Inject, BadRequestException } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { IntegrationServiceDecorator } from '@libs/common/utils/decorators/integration-service.decorator';
+import { dataCenterConfigsForWebhook } from '@libs/common/utils/webhooks/webhook-source-host';
 import { IntegrationConfigKey, PlatformType } from '@libs/core/domain/enums';
 import { ICodeManagementService } from '@libs/platform/domain/platformIntegrations/interfaces/code-management.interface';
 import { OrganizationAndTeamData } from '@libs/core/infrastructure/config/types/general/organizationAndTeamData';
@@ -40,6 +41,12 @@ import {
     PULL_REQUESTS_SERVICE_TOKEN,
 } from '@libs/platformData/domain/pullRequests/contracts/pullRequests.service.contracts';
 
+import { RepositoryDownloadTokenError } from './github/repository-download-token';
+import type {
+    RepositoryArchiveAnswer,
+    RepositoryArchiveRequest,
+} from '@libs/platform/domain/platformIntegrations/types/codeManagement/repository-archive.type';
+
 const PULL_REQUEST_AUTHORS_WINDOW_DAYS = 60;
 
 @Injectable()
@@ -72,7 +79,19 @@ export class BitbucketService implements Omit<
 
     private async getImplementation(
         organizationAndTeamData?: OrganizationAndTeamData,
+        requestedHost?: string,
     ): Promise<any> {
+        if (requestedHost !== undefined && typeof requestedHost !== 'string') {
+            throw new BadRequestException('Bitbucket host must be a string.');
+        }
+
+        // A request that carries a Data Center host is a first-time setup: no
+        // auth is stored yet, so the lookup below cannot answer, and Cloud
+        // would take the call and report a connection it never made (#2570).
+        if (requestedHost?.trim()) {
+            return this.bitbucketDataCenterService;
+        }
+
         if (!organizationAndTeamData) {
             return this.bitbucketCloudService;
         }
@@ -128,10 +147,34 @@ export class BitbucketService implements Omit<
         params: any,
     ): Promise<IntegrationConfigEntity | null> {
         try {
+            // Bitbucket Data Center numbers repositories per server: a
+            // config takes the event only with the same project key and slug.
+            if (params?.dataCenterRepository) {
+                const repositoryId = String(params?.repository?.id ?? '');
+                const configs =
+                    await this.integrationConfigService.findIntegrationConfigWithTeams(
+                        IntegrationConfigKey.REPOSITORIES,
+                        repositoryId,
+                        PlatformType.BITBUCKET,
+                    );
+                return (
+                    dataCenterConfigsForWebhook(configs, {
+                        ...params.dataCenterRepository,
+                        repositoryId,
+                    })[0] ?? null
+                );
+            }
+
+            // Scoped to this platform's active integrations, as GitHub's
+            // is: the id alone also matches repositories of other platforms.
             const integrationConfig =
                 await this.integrationConfigService.findOne({
                     configKey: IntegrationConfigKey.REPOSITORIES,
                     configValue: [{ id: params?.repository?.id?.toString() }],
+                    integration: {
+                        status: true,
+                        platform: PlatformType.BITBUCKET,
+                    },
                 });
 
             return integrationConfig &&
@@ -151,16 +194,22 @@ export class BitbucketService implements Omit<
         }
     }
 
-    async countReactions(params: { comments: any[]; pr: any }): Promise<any[]> {
+    async countReactions(params: {
+        comments: any[];
+        pr: any;
+        summaryIds?: (number | string)[];
+    }): Promise<any[]> {
         try {
             const { comments, pr } = params;
+            const summaryIds = new Set(params.summaryIds);
             const thumbsUpText = '👍';
             const thumbsDownText = '👎';
 
             const commentsWithNumberOfReactions = comments
                 .filter(
                     (comment: any) =>
-                        comment.replies && comment.replies.length > 0,
+                        Array.isArray(comment.replies) &&
+                        (comment.replies.length > 0 || summaryIds.has(comment.id)),
                 )
                 .map((comment: any) => {
                     comment.totalReactions = 0;
@@ -209,7 +258,10 @@ export class BitbucketService implements Omit<
 
             const reactionsInComments: ReactionsInComments[] =
                 commentsWithNumberOfReactions
-                    .filter((comment) => comment.totalReactions > 0)
+                    .filter(
+                        (comment) =>
+                            comment.totalReactions > 0 || summaryIds.has(comment.id),
+                    )
                     .map((comment: any) => ({
                         reactions: {
                             thumbsUp: comment.thumbsUp,
@@ -454,6 +506,87 @@ export class BitbucketService implements Omit<
         return impl.getListMembers(params);
     }
 
+    /** Data Center reads the permission; Cloud asks the workspace permissions (undefined when it cannot). */
+    async userCanWrite(params: any): Promise<boolean | undefined> {
+        const impl = await this.getImplementation(
+            params.organizationAndTeamData,
+        );
+        return impl.userCanWrite?.(params);
+    }
+
+    // Kody Runtime source and reads: each forwards to the connection's
+    // implementation (codeManagement.service.ts checks the method here).
+
+    /**
+     * The connection's implementation for a Kody Runtime call. Unlike
+     * getImplementation, a failed lookup of the stored auth is thrown, never
+     * read as Cloud: a Data Center connection's credential must not go to
+     * Bitbucket Cloud because the lookup was unavailable.
+     */
+    private async getRuntimeImplementation(
+        organizationAndTeamData: OrganizationAndTeamData,
+    ): Promise<any> {
+        const authDetails =
+            await this.integrationService.getPlatformAuthDetails<BitbucketAuthDetail>(
+                organizationAndTeamData,
+                PlatformType.BITBUCKET,
+            );
+        return authDetails?.host?.trim()
+            ? this.bitbucketDataCenterService
+            : this.bitbucketCloudService;
+    }
+
+    async streamRepositoryArchive(
+        params: RepositoryArchiveRequest,
+    ): Promise<RepositoryArchiveAnswer> {
+        const impl = await this.getRuntimeImplementation(
+            params.organizationAndTeamData,
+        );
+        if (!impl.streamRepositoryArchive) {
+            throw new RepositoryDownloadTokenError(
+                'unsupported_auth',
+                'This Bitbucket connection cannot download a source archive',
+            );
+        }
+        return impl.streamRepositoryArchive(params);
+    }
+
+    async repositorySourceApiHost(
+        organizationAndTeamData: OrganizationAndTeamData,
+    ): Promise<string> {
+        const impl = await this.getRuntimeImplementation(organizationAndTeamData);
+        if (!impl.repositorySourceApiHost) {
+            throw new RepositoryDownloadTokenError(
+                'unsupported_auth',
+                'This Bitbucket connection cannot download a source archive',
+            );
+        }
+        return impl.repositorySourceApiHost(organizationAndTeamData);
+    }
+
+    async getDefaultBranchHead(params: {
+        organizationAndTeamData: OrganizationAndTeamData;
+        repository: { id: string; name: string; owner?: string };
+    }): Promise<{ branch: string; sha: string } | null> {
+        const impl = await this.getRuntimeImplementation(
+            params.organizationAndTeamData,
+        );
+        return impl.getDefaultBranchHead?.(params);
+    }
+
+    async getFileContentAtRef(params: {
+        organizationAndTeamData: OrganizationAndTeamData;
+        repository: { id: string; name: string; owner?: string };
+        path: string;
+        ref: string;
+        maxBytes: number;
+    }): Promise<string | null> {
+        const impl = await this.getRuntimeImplementation(
+            params.organizationAndTeamData,
+        );
+        return impl.getFileContentAtRef?.(params);
+    }
+
     async verifyConnection(params: any) {
         const impl = await this.getImplementation(
             params.organizationAndTeamData,
@@ -618,9 +751,16 @@ export class BitbucketService implements Omit<
     }
 
     async createAuthIntegration(params: any) {
-        const impl = await this.getImplementation(
-            params.organizationAndTeamData,
-        );
+        // The submitted host decides, not the stored one: on the first Data
+        // Center connection there is nothing stored to read, and a new
+        // connection beside a Data Center one is Cloud when it names no host.
+        const impl =
+            params?.newConnection && !params?.host?.trim()
+                ? this.bitbucketCloudService
+                : await this.getImplementation(
+                      params?.organizationAndTeamData,
+                      params?.host,
+                  );
         return impl.createAuthIntegration(params);
     }
 
@@ -667,16 +807,11 @@ export class BitbucketService implements Omit<
     }
 
     async handleIntegration(
-        integration: any,
         authDetails: any,
         organizationAndTeamData: OrganizationAndTeamData,
     ) {
         const impl = await this.getImplementation(organizationAndTeamData);
-        return impl.handleIntegration(
-            integration,
-            authDetails,
-            organizationAndTeamData,
-        );
+        return impl.handleIntegration(authDetails, organizationAndTeamData);
     }
 
     async addAccessToken(
@@ -777,6 +912,16 @@ export class BitbucketService implements Omit<
             params.organizationAndTeamData,
         );
         return impl.getPullRequestReviewComments(params);
+    }
+
+    async getAnsweredReviewThreadRootIds(params: any) {
+        const impl = await this.getImplementation(
+            params.organizationAndTeamData,
+        );
+        if (typeof impl.getAnsweredReviewThreadRootIds !== 'function') {
+            return null;
+        }
+        return impl.getAnsweredReviewThreadRootIds(params);
     }
 
     async isWebhookActive(params: any) {

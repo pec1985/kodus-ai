@@ -17,25 +17,32 @@ import {
 } from '@libs/automation/domain/automation/contracts/automation.service';
 import { AutomationType } from '@libs/automation/domain/automation/enum/automation-type';
 import {
-    forgejoConfigsForWebhook,
+    dataCenterConfigsForWebhook,
+    type DataCenterRepository,
     normalizeHost,
     storedHostOf,
+    webhookConfigsOfInstance,
 } from '@libs/common/utils/webhooks/webhook-source-host';
 
 export type WebhookDisambiguator = {
     /**
-     * Host of the source provider (e.g. `gitlab.ikatec.cloud`). Used to pick
-     * the correct IntegrationConfig when (platform, repositoryId) collide
-     * across self-hosted instances. Compared against
-     * `integration.authIntegration.authDetails.host`.
+     * Host of the instance that sent the webhook (e.g. `gitlab-c.example`).
+     * GitLab, Forgejo and GitHub Enterprise Server number repositories per
+     * instance, so only a config on this host may take the webhook
+     * (`webhookConfigsOfInstance`).
      */
     host?: string;
     /**
-     * `owner/repo` the webhook names. Forgejo only: resolves the repository
-     * when the integration stores another address for the instance than
-     * the one in the payload.
+     * `owner/repo` the webhook names. Resolves the repository when a config
+     * lists no repository URL and Kodus reaches the instance at another
+     * address than the one in the payload.
      */
     repositoryFullName?: string;
+    /**
+     * Bitbucket Data Center's project key and slug: its payloads carry no
+     * URL, and it numbers repositories per server.
+     */
+    dataCenterRepository?: DataCenterRepository;
 };
 
 @Injectable()
@@ -51,18 +58,7 @@ export class WebhookContextService {
         private readonly automationService: IAutomationService,
     ) {}
 
-    /**
-     * Retrieves the organization, team, and active automation context.
-     */
-    async getContext(
-        platformType: PlatformType,
-        repositoryId: string,
-        disambiguator?: WebhookDisambiguator,
-    ): Promise<{
-        organizationAndTeamData: OrganizationAndTeamData;
-        teamAutomationId: string;
-        botUsername?: string;
-    } | null> {
+    private async connectedConfigs(platformType: PlatformType, repositoryId: string, disambiguator?: WebhookDisambiguator) {
         const configs =
             await this.integrationConfigService.findIntegrationConfigWithTeams(
                 IntegrationConfigKey.REPOSITORIES,
@@ -71,25 +67,34 @@ export class WebhookContextService {
             );
 
         if (!configs?.length) {
-            return null;
+            return [];
         }
 
         const candidates =
-            platformType === PlatformType.FORGEJO
-                ? forgejoConfigsForWebhook(configs, {
+            platformType === PlatformType.FORGEJO ||
+            platformType === PlatformType.GITLAB ||
+            platformType === PlatformType.GITHUB
+                ? webhookConfigsOfInstance(platformType, configs, {
                       ...disambiguator,
                       repositoryId,
                   })
-                : this.disambiguateConfigs(configs, disambiguator);
+                : platformType === PlatformType.BITBUCKET &&
+                    disambiguator?.dataCenterRepository
+                  ? dataCenterConfigsForWebhook(configs, {
+                        ...disambiguator.dataCenterRepository,
+                        repositoryId,
+                    })
+                  : this.disambiguateConfigs(configs, disambiguator);
 
         if (!candidates.length) {
-            // Forgejo repository ids are per instance: no config found is on
-            // the sending host or keeps the same `owner/repo`. Both sides are
-            // logged, so an instance stored at another address than its
-            // ROOT_URL, whose repository was also renamed, shows up here.
+            // GitLab and Forgejo repository ids are per instance: no config
+            // found is on the sending host or keeps the same `owner/repo`.
+            // Both sides are logged, so an instance stored at another address
+            // than the one in its URLs, whose repository was also renamed,
+            // shows up here.
             this.logger.warn({
                 message:
-                    'Webhook ignored: the repository id is connected only on other Forgejo instances',
+                    'Webhook ignored: the repository id is connected only on other instances',
                 context: WebhookContextService.name,
                 metadata: {
                     platformType,
@@ -106,8 +111,37 @@ export class WebhookContextService {
                     })),
                 },
             });
-            return null;
+            return [];
         }
+
+        return candidates;
+    }
+
+    /** A configuration repository needs a connection, independently of code review automation. */
+    async getRuntimePushContext(platformType: PlatformType, repositoryId: string, disambiguator?: WebhookDisambiguator) {
+        const candidates = await this.connectedConfigs(platformType, repositoryId, disambiguator);
+        if (candidates.length !== 1) return null;
+        const { team, integration } = candidates[0];
+        if (!team?.organization?.uuid || !team.uuid || !integration?.uuid) return null;
+        return { organizationAndTeamData: {
+            organizationId: team.organization.uuid, teamId: team.uuid, integrationId: integration.uuid,
+        } };
+    }
+
+    /**
+     * Retrieves the organization, team, and active automation context.
+     */
+    async getContext(
+        platformType: PlatformType,
+        repositoryId: string,
+        disambiguator?: WebhookDisambiguator,
+    ): Promise<{
+        organizationAndTeamData: OrganizationAndTeamData;
+        teamAutomationId: string;
+        botUsername?: string;
+    } | null> {
+        const candidates = await this.connectedConfigs(platformType, repositoryId, disambiguator);
+        if (!candidates.length) return null;
 
         const automations = await this.automationService.find({
             automationType: AutomationType.AUTOMATION_CODE_REVIEW,
@@ -127,6 +161,7 @@ export class WebhookContextService {
         }
 
         const candidateTeamIds: string[] = [];
+        const reviewDisabledConnectionIds: string[] = [];
 
         for (const config of candidates) {
             if (!config?.team?.organization?.uuid || !config?.team?.uuid) {
@@ -134,6 +169,11 @@ export class WebhookContextService {
             }
 
             candidateTeamIds.push(config.team.uuid);
+
+            if (config?.integration?.reviewEnabled === false) {
+                reviewDisabledConnectionIds.push(config.integration.uuid);
+                continue;
+            }
 
             const teamAutomations = await this.teamAutomationService.find({
                 automation: { uuid: automation.uuid },
@@ -146,6 +186,7 @@ export class WebhookContextService {
                     organizationAndTeamData: {
                         organizationId: config.team.organization.uuid,
                         teamId: config.team.uuid,
+                        integrationId: config?.integration?.uuid,
                     },
                     teamAutomationId: teamAutomations[0].uuid,
                     botUsername:
@@ -164,7 +205,12 @@ export class WebhookContextService {
             message:
                 'Webhook ignored: repository is connected but no team has an active code review automation',
             context: WebhookContextService.name,
-            metadata: { platformType, repositoryId, candidateTeamIds },
+            metadata: {
+                platformType,
+                repositoryId,
+                candidateTeamIds,
+                reviewDisabledConnectionIds,
+            },
         });
 
         return null;
